@@ -1,8 +1,10 @@
 #include "encoder.h"
+extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/opt.h>
+}
 #include <cstdio>
 
 Encoder::~Encoder() { shutdown(); }
