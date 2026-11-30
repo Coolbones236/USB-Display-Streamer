@@ -1,0 +1,58 @@
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+#include "protocol.h"
+
+struct Stats {
+  std::atomic<bool> connected{false};
+  std::atomic<uint64_t> framesSent{0}, framesDropped{0}, bytesSent{0};
+  std::atomic<double> rttMs{0};
+  std::atomic<double> encodeMs{0};
+};
+
+// Single-client TCP server. Owns a small send queue that drops stale video when the socket backs up.
+class Server {
+ public:
+  using TouchHandler = std::function<void(const proto::TouchEvent*, int count)>;
+
+  Server(int port, Stats& stats) : port_(port), stats_(stats) {}
+  ~Server() { stop(); }
+
+  bool start();
+  void stop();
+
+  void onTouch(TouchHandler h) { touch_ = std::move(h); }
+  // Called (from the net thread) when a client connects; return the CONFIG payload.
+  std::function<std::vector<uint8_t>()> makeConfig;
+  std::function<void()> onClientReady;  // client connected -> force an IDR
+  std::function<void()> onIdrRequest;   // client asked for a keyframe
+
+  bool hasClient() const { return stats_.connected; }
+  // Queue an encoded video frame. Never blocks. Drops the oldest queued frames beyond the limit.
+  void sendVideo(const uint8_t* data, size_t len, bool key, uint64_t ptsUs);
+
+ private:
+  void acceptLoop();
+  void senderLoop(uintptr_t sock);
+  void readerLoop(uintptr_t sock);
+  void enqueue(std::vector<uint8_t>&& frame, bool droppable);
+
+  int port_;
+  Stats& stats_;
+  TouchHandler touch_;
+  uintptr_t listen_ = ~0ull;
+  std::atomic<bool> running_{false};
+  std::thread acceptThread_;
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  struct Item { std::vector<uint8_t> bytes; bool droppable; };
+  std::deque<Item> q_;
+  std::atomic<bool> clientAlive_{false};
+};

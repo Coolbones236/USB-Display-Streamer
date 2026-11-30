@@ -1,0 +1,48 @@
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+// Keep in sync with docs/protocol.md and android Protocol.kt.
+namespace proto {
+
+constexpr uint16_t kMagic = 0x5544;
+constexpr size_t kHeaderSize = 16;
+
+enum Type : uint8_t {
+  HELLO = 0x01, CONFIG = 0x02, VIDEO = 0x03,
+  PING = 0x04, PONG = 0x05, REQ_IDR = 0x06,
+  TOUCH = 0x10,
+};
+
+enum VideoFlags : uint8_t { FLAG_KEY = 1, FLAG_PARAMS = 2 };
+enum Action : uint8_t { DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, HOVER = 4 };
+enum Tool : uint8_t { FINGER = 0, STYLUS = 1, ERASER = 2 };
+
+#pragma pack(push, 1)
+struct Header {
+  uint16_t magic;
+  uint8_t type;
+  uint8_t flags;
+  uint32_t length;
+  uint64_t pts_us;
+};
+struct TouchEvent {
+  uint8_t id, action, tool, buttons;
+  float x, y, pressure;
+};
+#pragma pack(pop)
+static_assert(sizeof(Header) == kHeaderSize);
+static_assert(sizeof(TouchEvent) == 16);
+
+// Windows is little-endian, as is the wire format, so structs are sent as-is.
+inline std::vector<uint8_t> makeFrame(Type t, uint8_t flags, uint64_t pts,
+                                      const uint8_t* payload, uint32_t len) {
+  std::vector<uint8_t> out(kHeaderSize + len);
+  Header h{kMagic, t, flags, len, pts};
+  std::memcpy(out.data(), &h, sizeof h);
+  if (len) std::memcpy(out.data() + kHeaderSize, payload, len);
+  return out;
+}
+
+}  // namespace proto
