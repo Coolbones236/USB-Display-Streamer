@@ -2,8 +2,23 @@ name: build
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   android:
@@ -31,22 +46,21 @@ jobs:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare vcpkg cache dir
+      - name: Prepare vcpkg cache directory
         shell: pwsh
         run: New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-      # FFmpeg takes 30+ min to compile; cache it so later runs take a couple of minutes.
       - uses: actions/cache@v4
         with:
           path: vcpkg-cache
           key: vcpkg-ffmpeg-nvcodec-${{ runner.os }}-v1
-      - name: Install FFmpeg (with NVENC)
+      - name: Install FFmpeg with NVENC
         shell: pwsh
         run: vcpkg install "ffmpeg[nvcodec]:x64-windows"
       - name: Configure
         working-directory: pc
         shell: pwsh
         run: cmake -B build -G "Visual Studio 18 2026" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-      - name: Build
+      - name: Build Release
         working-directory: pc
         run: cmake --build build --config Release
       - name: Validate PowerShell launcher
@@ -71,7 +85,10 @@ jobs:
           Copy-Item pc/build/Release/* dist/ -Recurse
           Copy-Item config.ini dist/
           Copy-Item scripts/*.ps1 dist/scripts/
+          if (-not (Test-Path dist/usb-display.exe)) {
+            throw "Expected pc/build/Release/usb-display.exe was not packaged."
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: usb-display-windows
-          path: dist
+          path: dist/
