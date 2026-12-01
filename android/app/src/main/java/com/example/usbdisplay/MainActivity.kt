@@ -386,7 +386,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             alpha = 0.01f
             isFocusable = true
             isFocusableInTouchMode = true
-            singleLine = true
+            setSingleLine(true)
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         }
