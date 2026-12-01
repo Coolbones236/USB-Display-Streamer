@@ -20,6 +20,8 @@ struct Stats {
 class Server {
  public:
   using TouchHandler = std::function<void(const proto::TouchEvent*, int count)>;
+  using ScrollHandler = std::function<void(float x, float y, float cursorX, float cursorY)>;
+  using KeyHandler = std::function<void(uint8_t kind, uint16_t code, bool down)>;
 
   Server(int port, Stats& stats) : port_(port), stats_(stats) {}
   ~Server() { stop(); }
@@ -28,24 +30,31 @@ class Server {
   void stop();
 
   void onTouch(TouchHandler h) { touch_ = std::move(h); }
+  void onScroll(ScrollHandler h) { scroll_ = std::move(h); }
+  void onKey(KeyHandler h) { key_ = std::move(h); }
   // Called (from the net thread) when a client connects; return the CONFIG payload.
   std::function<std::vector<uint8_t>()> makeConfig;
   std::function<void()> onClientReady;  // client connected -> force an IDR
+  std::function<void()> onClientDisconnected;
   std::function<void()> onIdrRequest;   // client asked for a keyframe
 
   bool hasClient() const { return stats_.connected; }
   // Queue an encoded video frame. Never blocks. Drops the oldest queued frames beyond the limit.
   void sendVideo(const uint8_t* data, size_t len, bool key, uint64_t ptsUs);
+  void sendCursor(int monitorX, int monitorY, int width, int height);
 
  private:
   void acceptLoop();
   void senderLoop(uintptr_t sock);
   void readerLoop(uintptr_t sock);
   void enqueue(std::vector<uint8_t>&& frame, bool droppable);
+  void enqueueCursor(std::vector<uint8_t>&& frame);
 
   int port_;
   Stats& stats_;
   TouchHandler touch_;
+  ScrollHandler scroll_;
+  KeyHandler key_;
   uintptr_t listen_ = ~0ull;
   std::atomic<bool> running_{false};
   std::thread acceptThread_;
@@ -55,4 +64,5 @@ class Server {
   struct Item { std::vector<uint8_t> bytes; bool droppable; };
   std::deque<Item> q_;
   std::atomic<bool> clientAlive_{false};
+  std::atomic<uint64_t> clientGeneration_{0};
 };

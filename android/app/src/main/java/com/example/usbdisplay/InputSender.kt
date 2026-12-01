@@ -1,73 +1,293 @@
 package com.example.usbdisplay
 
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
 
-/**
- * Converts MotionEvents into the 16-byte wire events. Coordinates are normalized to the SurfaceView,
- * which is sized to exactly match the video aspect ratio, so (0,0)-(1,1) maps to the virtual monitor.
- */
+enum class InputMode { TOUCH, TRACKPAD, STYLUS }
+
 class InputSender(
     private val conn: Connection,
-    private val onMouseMove: (Float, Float) -> Unit,
+    private val onPointerMove: (Float, Float) -> Unit,
 ) {
+    var mode = InputMode.TOUCH
+    private val ui = Handler(Looper.getMainLooper())
+    private var cursorX = 0.5f
+    private var cursorY = 0.5f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var lastCentroidY = 0f
+    private var downAt = 0L
+    private var moved = false
+    private var twoFingerGesture = false
+    private var directScroll = false
 
-    fun onTouch(v: View, e: MotionEvent): Boolean {
+    fun onTouch(v: View, e: MotionEvent): Boolean =
+        if (mode == InputMode.TRACKPAD) trackpad(v, e) else direct(v, e)
+
+    private fun direct(v: View, e: MotionEvent): Boolean {
         val w = v.width.toFloat().coerceAtLeast(1f)
         val h = v.height.toFloat().coerceAtLeast(1f)
-        val masked = e.actionMasked
-        val out = ByteBuffer.allocate(16 * e.pointerCount).order(ByteOrder.LITTLE_ENDIAN)
-        var n = 0
-
-        fun add(i: Int, action: Int) {
-            val tool = when (e.getToolType(i)) {
-                MotionEvent.TOOL_TYPE_STYLUS -> Protocol.TOOL_STYLUS
-                MotionEvent.TOOL_TYPE_ERASER -> Protocol.TOOL_ERASER
-                MotionEvent.TOOL_TYPE_MOUSE -> Protocol.TOOL_MOUSE
-                else -> Protocol.TOOL_FINGER
+        if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount == 2) {
+            lastCentroidY = (e.getY(0) + e.getY(1)) * 0.5f
+        }
+        if (e.actionMasked == MotionEvent.ACTION_MOVE && e.pointerCount == 2) {
+            val centroidY = (e.getY(0) + e.getY(1)) * 0.5f
+            val dy = centroidY - lastCentroidY
+            val distanceChange = abs(
+                kotlin.math.hypot((e.getX(0) - e.getX(1)).toDouble(), (e.getY(0) - e.getY(1)).toDouble())
+                    .toFloat() - twoFingerDistance
+            )
+            if (directScroll || abs(dy) > 2f && abs(dy) > distanceChange) {
+                if (!directScroll) sendEvents(e, Protocol.ACTION_CANCEL, w, h)
+                directScroll = true
+                val centerX = ((e.getX(0) + e.getX(1)) * 0.5f / w).coerceIn(0f, 1f)
+                val centerY = (centroidY / h).coerceIn(0f, 1f)
+                moveFallback(centerX, centerY)
+                conn.sendScroll(
+                    0f, -dy / (40f * v.resources.displayMetrics.density),
+                    centerX, centerY
+                )
+                lastCentroidY = centroidY
+                return true
             }
-            val barrel = if (e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0) 1 else 0
-            out.put(e.getPointerId(i).toByte()).put(action.toByte()).put(tool.toByte()).put(barrel.toByte())
-            out.putFloat((e.getX(i) / w).coerceIn(0f, 1f))
-            out.putFloat((e.getY(i) / h).coerceIn(0f, 1f))
-            out.putFloat(e.getPressure(i).coerceIn(0f, 1f))
-            if (tool == Protocol.TOOL_MOUSE) {
-                onMouseMove((e.getX(i) / w).coerceIn(0f, 1f), (e.getY(i) / h).coerceIn(0f, 1f))
-            }
-            n++
+            lastCentroidY = centroidY
+        } else if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount == 2) {
+            twoFingerDistance = kotlin.math.hypot(
+                (e.getX(0) - e.getX(1)).toDouble(), (e.getY(0) - e.getY(1)).toDouble()
+            ).toFloat()
         }
 
-        when (masked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> add(e.actionIndex, Protocol.ACTION_DOWN)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> add(e.actionIndex, Protocol.ACTION_UP)
-            MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) add(i, Protocol.ACTION_CANCEL)
-            MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) add(i, Protocol.ACTION_MOVE)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                directScroll = false
+                if (e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+                    ui.postDelayed(longPress, 500)
+                    longPressX = e.x / w
+                    longPressY = e.y / h
+                    longPressViewX = e.x
+                    longPressViewY = e.y
+                    longPressPointerId = e.getPointerId(0)
+                }
+                moveFallback(e.x / w, e.y / h)
+                sendEvents(e, Protocol.ACTION_DOWN, w, h, e.actionIndex)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                ui.removeCallbacks(longPress)
+                sendEvents(e, Protocol.ACTION_DOWN, w, h, e.actionIndex)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val slop = 8f * v.resources.displayMetrics.density
+                if (kotlin.math.hypot((e.x - longPressViewX).toDouble(), (e.y - longPressViewY).toDouble()) > slop) {
+                    ui.removeCallbacks(longPress)
+                }
+                for (i in 0 until e.pointerCount) moveFallback(e.getX(i) / w, e.getY(i) / h)
+                if (!directScroll) sendEvents(e, Protocol.ACTION_MOVE, w, h)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                ui.removeCallbacks(longPress)
+                if (directScroll) {
+                    if (e.actionMasked == MotionEvent.ACTION_UP) directScroll = false
+                } else sendEvents(e, Protocol.ACTION_UP, w, h, e.actionIndex)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                ui.removeCallbacks(longPress)
+                if (!directScroll) sendEvents(e, Protocol.ACTION_CANCEL, w, h)
+                directScroll = false
+            }
             else -> return false
         }
-        if (n > 0) conn.sendTouch(out.array().copyOf(16 * n), n)
         return true
     }
 
-    /** Stylus hover (pen near the glass but not touching). */
-    fun onHover(v: View, e: MotionEvent): Boolean {
-        if (e.actionMasked != MotionEvent.ACTION_HOVER_MOVE) return false
-        val tool = when (e.getToolType(0)) {
-            MotionEvent.TOOL_TYPE_STYLUS -> Protocol.TOOL_STYLUS
-            MotionEvent.TOOL_TYPE_MOUSE -> Protocol.TOOL_MOUSE
-            else -> return false
-        }
+    private var twoFingerDistance = 0f
+    private var longPressX = 0f
+    private var longPressY = 0f
+    private var longPressViewX = 0f
+    private var longPressViewY = 0f
+    private var longPressPointerId = 0
+    private val longPress = Runnable {
+        sendEvent(longPressPointerId, Protocol.ACTION_CANCEL, Protocol.TOOL_FINGER, 0,
+            longPressX, longPressY, 0f, 0f, 0f)
+        click(longPressX, longPressY, right = true)
+    }
+
+    private fun trackpad(v: View, e: MotionEvent): Boolean {
         val w = v.width.toFloat().coerceAtLeast(1f)
         val h = v.height.toFloat().coerceAtLeast(1f)
-        if (tool == Protocol.TOOL_MOUSE) {
-            onMouseMove((e.x / w).coerceIn(0f, 1f), (e.y / h).coerceIn(0f, 1f))
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downAt = e.eventTime
+                lastX = e.x
+                lastY = e.y
+                moved = false
+                twoFingerGesture = false
+                moveFallback(cursorX, cursorY)
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (e.pointerCount >= 2) {
+                    twoFingerGesture = true
+                    lastCentroidY = (e.getY(0) + e.getY(1)) * 0.5f
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (e.pointerCount >= 2 && twoFingerGesture) {
+                    val centroid = (e.getY(0) + e.getY(1)) * 0.5f
+                    val dy = centroid - lastCentroidY
+                    if (abs(dy) > 0.5f) {
+                        moved = true
+                        conn.sendScroll(
+                            0f, -dy / (40f * v.resources.displayMetrics.density), cursorX, cursorY
+                        )
+                    }
+                    lastCentroidY = centroid
+                } else {
+                    val dx = e.x - lastX
+                    val dy = e.y - lastY
+                    val density = v.resources.displayMetrics.density
+                    val speed = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                    val acceleration = 1f + min(speed / (30f * density), 2f)
+                    if (abs(dx) + abs(dy) > 0.1f) moved = true
+                    cursorX = (cursorX + dx * acceleration / w).coerceIn(0f, 1f)
+                    cursorY = (cursorY + dy * acceleration / h).coerceIn(0f, 1f)
+                    moveFallback(cursorX, cursorY)
+                    sendMouse(cursorX, cursorY, Protocol.ACTION_MOVE, 0)
+                    lastX = e.x
+                    lastY = e.y
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (!moved && twoFingerGesture) click(cursorX, cursorY, right = true)
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!moved && !twoFingerGesture && e.eventTime - downAt < 500) click(cursorX, cursorY)
+                twoFingerGesture = false
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                twoFingerGesture = false
+                return true
+            }
         }
-        val b = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
-        b.put(e.getPointerId(0).toByte()).put(Protocol.ACTION_HOVER.toByte())
-            .put(tool.toByte()).put(0)
-        b.putFloat((e.x / w).coerceIn(0f, 1f)).putFloat((e.y / h).coerceIn(0f, 1f)).putFloat(0f)
-        conn.sendTouch(b.array(), 1)
         return true
+    }
+
+    fun onHover(v: View, e: MotionEvent): Boolean {
+        if (e.actionMasked != MotionEvent.ACTION_HOVER_MOVE &&
+            e.actionMasked != MotionEvent.ACTION_BUTTON_PRESS &&
+            e.actionMasked != MotionEvent.ACTION_BUTTON_RELEASE) return false
+        val tool = e.getToolType(0)
+        val w = v.width.toFloat().coerceAtLeast(1f)
+        val h = v.height.toFloat().coerceAtLeast(1f)
+        val x = (e.x / w).coerceIn(0f, 1f)
+        val y = (e.y / h).coerceIn(0f, 1f)
+        if (tool == MotionEvent.TOOL_TYPE_MOUSE) {
+            moveFallback(x, y)
+            sendMouse(x, y, Protocol.ACTION_HOVER, 0)
+            return true
+        }
+        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
+            moveFallback(x, y)
+            sendEvent(
+                0, Protocol.ACTION_HOVER, toolFor(tool), barrel(e), x, y,
+                e.getPressure(0).coerceIn(0f, 1f), tiltX(e), tiltY(e)
+            )
+            return true
+        }
+        return false
+    }
+
+    fun sendKey(keyCode: Int, down: Boolean) = conn.sendKey(Protocol.KEY_VIRTUAL, keyCode, down)
+
+    fun updateRemotePosition(x: Float, y: Float) {
+        cursorX = x.coerceIn(0f, 1f)
+        cursorY = y.coerceIn(0f, 1f)
+    }
+
+    fun sendUnicode(codeUnit: Char) {
+        conn.sendKey(Protocol.KEY_UNICODE, codeUnit.code, true)
+        conn.sendKey(Protocol.KEY_UNICODE, codeUnit.code, false)
+    }
+
+    private fun click(x: Float, y: Float, right: Boolean = false) {
+        val buttons = if (right) 2 else 1
+        sendMouse(x, y, Protocol.ACTION_DOWN, buttons)
+        sendMouse(x, y, Protocol.ACTION_UP, buttons)
+    }
+
+    private fun sendMouse(x: Float, y: Float, action: Int, buttons: Int) =
+        sendEvent(0, action, Protocol.TOOL_MOUSE, buttons, x, y, 0f, 0f, 0f)
+
+    private fun sendEvents(e: MotionEvent, action: Int, w: Float, h: Float, onlyIndex: Int = -1) {
+        val indices = if (onlyIndex >= 0) listOf(onlyIndex) else (0 until e.pointerCount).toList()
+        val buffer = ByteBuffer.allocate(Protocol.TOUCH_EVENT_SIZE * indices.size).order(ByteOrder.LITTLE_ENDIAN)
+        indices.forEach { i ->
+            val toolType = e.getToolType(i)
+            val x = (e.getX(i) / w).coerceIn(0f, 1f)
+            val y = (e.getY(i) / h).coerceIn(0f, 1f)
+            val type = toolFor(toolType)
+            val buttons = if (type == Protocol.TOOL_STYLUS || type == Protocol.TOOL_ERASER) barrel(e) else 0
+            putEvent(
+                buffer, e.getPointerId(i), action, type, buttons, x, y,
+                e.getPressure(i).coerceIn(0f, 1f), tiltX(e), tiltY(e)
+            )
+            if (type == Protocol.TOOL_MOUSE) moveFallback(x, y)
+        }
+        conn.sendTouch(buffer.array(), indices.size)
+    }
+
+    private fun sendEvent(
+        id: Int, action: Int, tool: Int, buttons: Int, x: Float, y: Float, pressure: Float, tiltX: Float, tiltY: Float
+    ) {
+        val buffer = ByteBuffer.allocate(Protocol.TOUCH_EVENT_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        putEvent(buffer, id, action, tool, buttons, x, y, pressure, tiltX, tiltY)
+        conn.sendTouch(buffer.array(), 1)
+    }
+
+    private fun putEvent(
+        b: ByteBuffer, id: Int, action: Int, tool: Int, buttons: Int,
+        x: Float, y: Float, pressure: Float, tiltX: Float, tiltY: Float
+    ) {
+        b.put(id.toByte()).put(action.toByte()).put(tool.toByte()).put(buttons.toByte())
+            .putFloat(x).putFloat(y).putFloat(pressure).putFloat(tiltX).putFloat(tiltY)
+    }
+
+    private fun toolFor(tool: Int): Int = when (tool) {
+        MotionEvent.TOOL_TYPE_STYLUS -> Protocol.TOOL_STYLUS
+        MotionEvent.TOOL_TYPE_ERASER -> Protocol.TOOL_ERASER
+        MotionEvent.TOOL_TYPE_MOUSE -> Protocol.TOOL_MOUSE
+        else -> Protocol.TOOL_FINGER
+    }
+
+    private fun barrel(e: MotionEvent) =
+        if (e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0) 1 else 0
+
+    private fun tiltX(e: MotionEvent): Float {
+        val tilt = e.getAxisValue(MotionEvent.AXIS_TILT)
+        val azimuth = e.getAxisValue(MotionEvent.AXIS_ORIENTATION)
+        return Math.toDegrees((sin(tilt) * cos(azimuth)).toDouble()).toFloat().coerceIn(-90f, 90f)
+    }
+
+    private fun tiltY(e: MotionEvent): Float {
+        val tilt = e.getAxisValue(MotionEvent.AXIS_TILT)
+        val azimuth = e.getAxisValue(MotionEvent.AXIS_ORIENTATION)
+        return Math.toDegrees((sin(tilt) * sin(azimuth)).toDouble()).toFloat().coerceIn(-90f, 90f)
+    }
+
+    private fun moveFallback(x: Float, y: Float) {
+        cursorX = x.coerceIn(0f, 1f)
+        cursorY = y.coerceIn(0f, 1f)
+        onPointerMove(cursorX, cursorY)
     }
 }

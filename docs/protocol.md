@@ -24,9 +24,13 @@ forwards to the PC. All integers are **little-endian**.
 | 0x04 | PING   | both | `u64 echo_token` (sender's pts_us) |
 | 0x05 | PONG   | both | same payload as the PING it answers |
 | 0x06 | REQ_IDR| A→PC | empty. Android asks for a keyframe (after decoder reset / corruption) |
-| 0x10 | TOUCH  | A→PC | `u8 count` then `count` x 16-byte events |
+| 0x10 | TOUCH  | A→PC | legacy `u8 count` then `count` x 16-byte events |
+| 0x11 | SCROLL | A→PC | `f32 wheel_x, f32 wheel_y, f32 cursor_x, f32 cursor_y` |
+| 0x12 | KEY    | A→PC | `u8 kind, u16 code, u8 down` (kind: 0 virtual key, 1 UTF-16 code unit) |
+| 0x14 | TOUCH_EXT | A→PC | `u8 count` then `count` x 24-byte touch/pen events |
+| 0x20 | CURSOR | PC→A | normalized position, visibility, hotspot, and optional RGBA cursor bitmap |
 
-## Touch event (16 bytes)
+## Legacy touch event (16 bytes)
 
 | Offset | Size | Field    | Notes |
 |-------:|-----:|----------|-------|
@@ -38,16 +42,39 @@ forwards to the PC. All integers are **little-endian**.
 | 8      | 4    | y        | float32, normalized [0,1] |
 | 12     | 4    | pressure | float32 [0,1] |
 
-The PC maps (x, y) to the virtual monitor rectangle in virtual-screen coordinates. Mouse hover
-and button events move/click the Windows mouse pointer and show a matching cursor over the video
-on the tablet; finger and pen events retain touch/pen injection behavior.
+## Extended touch/pen event (24 bytes)
+
+The first 16 bytes retain the legacy layout. The extension adds:
+
+| Offset | Size | Field | Notes |
+|-------:|-----:|-------|-------|
+| 16     | 4    | tilt_x | float32 degrees, -90..90 |
+| 20     | 4    | tilt_y | float32 degrees, -90..90 |
+
+`buttons` bit 0 is the stylus barrel button; for `TOOL_MOUSE`, bit 0 means left and bit 1 means
+right mouse button. The PC maps (x, y) to the virtual monitor rectangle. Finger and pen events
+retain touch/pen injection behavior. Mouse events move/click the Windows pointer. `SCROLL` carries
+signed wheel notches and the normalized cursor position to scroll under (positive y scrolls up;
+positive x scrolls right). A `KEY` down event must be
+paired with an up event; Unicode codes are UTF-16 code units.
+
+## Cursor payload
+
+The first 17 bytes are `f32 x, f32 y, u8 visible, u16 width, u16 height, u16 hotspot_x, u16 hotspot_y`.
+Position is the Windows cursor hotspot normalized to the captured monitor rectangle. When the
+header flag bit 0 (`CURSOR_SHAPE`) is set, the payload is followed by `width * height` RGBA pixels
+(four bytes per pixel, row-major); zero dimensions select the tablet fallback pointer. Without that
+flag, the shape fields and bitmap are unchanged/omitted, allowing low-bandwidth position updates.
+Dimensions are limited to 256x256.
 
 ## Session flow
 
 1. Android connects, sends HELLO.
-2. PC replies CONFIG, then forces an IDR keyframe with parameter sets.
+2. PC replies CONFIG, then forces an IDR keyframe with parameter sets and sends cursor updates.
 3. PC streams VIDEO; both sides exchange PING/PONG every second for RTT.
-4. On disconnect (either side) the PC returns to `accept()`; Android retries every 1 s.
+4. On disconnect (either side) the PC returns to `accept()`; Android retries every 1 s and shows
+   waiting/reconnecting status. Android requests IDR after decoder/surface reset, malformed video,
+   or a prolonged output stall.
 
 ## Latency rules
 
