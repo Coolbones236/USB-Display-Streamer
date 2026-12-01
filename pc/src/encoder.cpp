@@ -38,9 +38,8 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
   hwFrames_ = av_hwframe_ctx_alloc(hwDevice_);
   auto* fc = (AVHWFramesContext*)hwFrames_->data;
   fc->format = AV_PIX_FMT_D3D11;
-  // TODO(verify): NVENC accepts BGR0 D3D11 frames on current FFmpeg. If init fails, switch to
-  // NV12 and convert with a D3D11 video processor (ID3D11VideoContext::VideoProcessorBlt).
-  fc->sw_format = AV_PIX_FMT_BGR0;
+  // Desktop Duplication textures use DXGI_FORMAT_B8G8R8A8_UNORM.
+  fc->sw_format = AV_PIX_FMT_BGRA;
   fc->width = w;
   fc->height = h;
   fc->initial_pool_size = 4;

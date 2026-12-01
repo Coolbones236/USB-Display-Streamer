@@ -62,5 +62,4 @@ usb-display/
 
 - Settings UI is a config file plus overlay readout (no GUI yet); `config.ini` changes need a restart.
 - No audio, no Wi-Fi, no HDR, no palm rejection tuning.
-- Encoder uses D3D11 hardware frames with BGR0 input; if your FFmpeg build rejects that, fall back
-  to a `scale_cuda`/NV12 conversion (see `TODO(verify)` in `encoder.cpp`).
+- Encoder uses D3D11 hardware frames with BGRA input to match the Desktop Duplication texture format.
