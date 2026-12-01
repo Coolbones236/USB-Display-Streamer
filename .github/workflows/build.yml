@@ -52,7 +52,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-ffmpeg-nvcodec-v1
+          key: vcpkg-ffmpeg-nvcodec-${{ runner.os }}-v1
       - name: Install FFmpeg with NVENC
         shell: pwsh
         run: vcpkg install "ffmpeg[nvcodec]:x64-windows"
