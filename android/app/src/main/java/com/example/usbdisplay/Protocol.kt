@@ -31,6 +31,7 @@ object Protocol {
     const val TOOL_FINGER = 0
     const val TOOL_STYLUS = 1
     const val TOOL_ERASER = 2
+    const val TOOL_MOUSE = 3
 
     class Header(val type: Int, val flags: Int, val length: Int, val ptsUs: Long)
 

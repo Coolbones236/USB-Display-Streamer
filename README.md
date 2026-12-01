@@ -13,6 +13,7 @@ usb-display/
   docs/protocol.md        wire format shared by both sides (read this first)
   config.ini              PC-side settings (resolution, fps, bitrate, monitor match, ...)
   scripts/adb_check.ps1   verifies adb + device + reverse tunnel
+  scripts/run.ps1         checks adb, opens the tablet app, and runs the PC streamer
   pc/                     Windows C++ streamer (CMake, FFmpeg, D3D11/DXGI)
   android/                Kotlin viewer (MediaCodec, SurfaceView)
 ```
@@ -34,15 +35,18 @@ usb-display/
 
 ## Quick start
 
-1. `scripts\adb_check.ps1` - confirms the tablet is `device` state and creates the reverse tunnel.
-2. Install the virtual display driver; in Windows Display Settings extend the desktop onto it and
-   place it where you like.
-3. Edit `config.ini`. Set `monitor_match` to part of the virtual monitor's device string.
+1. Install the virtual display driver; in Windows Display Settings extend the desktop onto it and
+   place it where you like. To show a browser on the tablet, move its window onto this Windows
+   virtual monitor (for example with `Win+Shift+Left/Right`); dragging a tab over the Android app
+   does not move it to the virtual monitor.
+2. Edit `config.ini`. Set `monitor_match` to part of the virtual monitor's device string.
    Run `usb-display.exe --list` to print monitors.
-4. Build and run the PC service: `cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake && cmake --build build --config Release`, then `build\Release\usb-display.exe`.
-5. Build/install the Android app (`./gradlew installDebug`) and open it. It retries the connection
-   every second until the PC service is up.
-6. Press a volume key on the tablet to toggle the stats overlay (fps, decode time, RTT, bitrate).
+3. Build the PC service: `cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake && cmake --build build --config Release`.
+4. Build/install the Android app (`./gradlew installDebug`), then run `scripts\run.ps1`. It checks
+   ADB, creates the reverse tunnel, opens the installed tablet app, and starts the PC streamer.
+   Pass `-Serial <device-serial>` if multiple Android devices are connected. If needed, use
+   `-Executable <path>` or `-Config <path>` to select the streamer build/config.
+5. Press a volume key on the tablet to toggle the stats overlay (fps, decode time, RTT, bitrate).
    It is always shown while disconnected, with the reason. The PC console prints a matching
    status line once per second (fps, Mbps, encode ms, RTT, dropped frames).
 

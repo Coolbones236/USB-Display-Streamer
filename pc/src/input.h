@@ -11,9 +11,11 @@ class InputInjector {
 
  private:
   POINT map(float nx, float ny) const;
+  void injectMouse(const proto::TouchEvent& e);
   void injectTouch(const proto::TouchEvent& e);
   void injectPen(const proto::TouchEvent& e);
   RECT target_{};
   HSYNTHETICPOINTERDEVICE pen_ = nullptr;
   bool touchOk_ = false;
+  bool mouseLeftDown_ = false;
 };

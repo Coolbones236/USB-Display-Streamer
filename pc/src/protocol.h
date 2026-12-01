@@ -17,7 +17,7 @@ enum Type : uint8_t {
 
 enum VideoFlags : uint8_t { FLAG_KEY = 1, FLAG_PARAMS = 2 };
 enum Action : uint8_t { DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, HOVER = 4 };
-enum Tool : uint8_t { FINGER = 0, STYLUS = 1, ERASER = 2 };
+enum Tool : uint8_t { FINGER = 0, STYLUS = 1, ERASER = 2, MOUSE = 3 };
 
 #pragma pack(push, 1)
 struct Header {
