@@ -63,13 +63,28 @@ jobs:
       - name: Build Release
         working-directory: pc
         run: cmake --build build --config Release
+      - name: Validate PowerShell launcher
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path scripts/run.ps1),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
+          New-Item -ItemType Directory -Force dist/scripts | Out-Null
           Copy-Item pc/build/Release/* dist/ -Recurse
           Copy-Item config.ini dist/
-          Copy-Item scripts/adb_check.ps1 dist/
+          Copy-Item scripts/*.ps1 dist/scripts/
           if (-not (Test-Path dist/usb-display.exe)) {
             throw "Expected pc/build/Release/usb-display.exe was not packaged."
           }

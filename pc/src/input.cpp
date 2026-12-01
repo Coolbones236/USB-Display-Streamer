@@ -19,8 +19,32 @@ POINT InputInjector::map(float nx, float ny) const {
 void InputInjector::handle(const proto::TouchEvent* ev, int n) {
   for (int i = 0; i < n; ++i) {
     if (ev[i].tool == proto::FINGER) injectTouch(ev[i]);
+    else if (ev[i].tool == proto::MOUSE) injectMouse(ev[i]);
     else injectPen(ev[i]);
   }
+}
+
+void InputInjector::injectMouse(const proto::TouchEvent& e) {
+  POINT p = map(e.x, e.y);
+  int virtualX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  int virtualY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  int virtualWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  int virtualHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  if (virtualWidth <= 1 || virtualHeight <= 1) return;
+
+  INPUT input{};
+  input.type = INPUT_MOUSE;
+  input.mi.dx = (LONG)((p.x - virtualX) * 65535.0 / (virtualWidth - 1));
+  input.mi.dy = (LONG)((p.y - virtualY) * 65535.0 / (virtualHeight - 1));
+  input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+  if (e.action == proto::DOWN && !mouseLeftDown_) {
+    input.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
+    mouseLeftDown_ = true;
+  } else if ((e.action == proto::UP || e.action == proto::CANCEL) && mouseLeftDown_) {
+    input.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
+    mouseLeftDown_ = false;
+  }
+  SendInput(1, &input, sizeof(input));
 }
 
 void InputInjector::injectTouch(const proto::TouchEvent& e) {

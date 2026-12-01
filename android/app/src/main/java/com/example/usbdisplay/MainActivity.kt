@@ -25,6 +25,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
     private lateinit var root: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var mouseCursor: MouseCursorView
     private lateinit var overlay: TextView
     private lateinit var conn: Connection
     private lateinit var decoder: VideoDecoder
@@ -45,6 +46,8 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         surfaceView = SurfaceView(this)
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        mouseCursor = MouseCursorView(this)
+        root.addView(mouseCursor, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         overlay = TextView(this).apply {
             setTextColor(Color.WHITE)
             setBackgroundColor(0x99000000.toInt())
@@ -58,7 +61,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
         conn = Connection(port, this)
         decoder = VideoDecoder { conn.requestIdr() }
-        input = InputSender(conn)
+        input = InputSender(conn, mouseCursor::updatePosition)
         surfaceView.holder.addCallback(this)
         surfaceView.setOnTouchListener { v, e -> input.onTouch(v, e) }
         surfaceView.setOnHoverListener { v, e -> input.onHover(v, e) }
@@ -92,6 +95,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
     private fun goImmersive() {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
             window.insetsController?.let {
                 it.hide(WindowInsets.Type.systemBars())
                 it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -99,8 +103,14 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         } else {
             @Suppress("DEPRECATION")
             root.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
         }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) goImmersive()
     }
 
     // --- SurfaceHolder.Callback ---
@@ -134,8 +144,10 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         val rh = root.height
         if (rw == 0 || rh == 0 || c.width == 0 || c.height == 0) { root.post { fitSurface(c) }; return }
         val scale = minOf(rw.toFloat() / c.width, rh.toFloat() / c.height)
-        val lp = FrameLayout.LayoutParams((c.width * scale).toInt(), (c.height * scale).toInt(), Gravity.CENTER)
-        surfaceView.layoutParams = lp
+        val width = (c.width * scale).toInt()
+        val height = (c.height * scale).toInt()
+        surfaceView.layoutParams = FrameLayout.LayoutParams(width, height, Gravity.CENTER)
+        mouseCursor.layoutParams = FrameLayout.LayoutParams(width, height, Gravity.CENTER)
     }
 
     private val statsTick = object : Runnable {

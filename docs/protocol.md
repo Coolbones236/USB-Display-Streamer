@@ -32,13 +32,15 @@ forwards to the PC. All integers are **little-endian**.
 |-------:|-----:|----------|-------|
 | 0      | 1    | id       | pointer id |
 | 1      | 1    | action   | 0 down, 1 move, 2 up, 3 cancel, 4 hover |
-| 2      | 1    | tool     | 0 finger, 1 stylus, 2 eraser |
+| 2      | 1    | tool     | 0 finger, 1 stylus, 2 eraser, 3 mouse |
 | 3      | 1    | buttons  | bit0 = stylus barrel button |
 | 4      | 4    | x        | float32, normalized [0,1] across the video surface |
 | 8      | 4    | y        | float32, normalized [0,1] |
 | 12     | 4    | pressure | float32 [0,1] |
 
-The PC maps (x, y) to the virtual monitor rectangle in virtual-screen coordinates.
+The PC maps (x, y) to the virtual monitor rectangle in virtual-screen coordinates. Mouse hover
+and button events move/click the Windows mouse pointer and show a matching cursor over the video
+on the tablet; finger and pen events retain touch/pen injection behavior.
 
 ## Session flow
 
