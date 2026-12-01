@@ -8,6 +8,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Connects to the PC through the `adb reverse` tunnel (127.0.0.1:port on the tablet) and keeps
@@ -19,6 +20,7 @@ class Connection(private val port: Int, private val listener: Listener) {
         fun onState(text: String)
         fun onConfig(cfg: StreamConfig)
         fun onVideo(data: ByteArray, key: Boolean)
+        fun onCursor(cursor: CursorUpdate)
         fun onRtt(ms: Double)
         fun onDisconnected()
     }
@@ -26,30 +28,46 @@ class Connection(private val port: Int, private val listener: Listener) {
     @Volatile private var running = false
     @Volatile private var out: BufferedOutputStream? = null
     @Volatile private var socket: Socket? = null
+    @Volatile private var hasConnectedOnce = false
     private var thread: Thread? = null
     // Writes are funneled through one thread so the UI thread never blocks on the socket.
-    private val writer = Executors.newSingleThreadExecutor()
+    @Volatile private var writer = Executors.newSingleThreadExecutor()
+    private val lastIdrRequestUs = AtomicLong(0)
+    val isRunning: Boolean get() = running
 
     fun start(screenW: Int, screenH: Int, hz: Int) {
         if (running) return
+        if (writer.isShutdown) writer = Executors.newSingleThreadExecutor()
         running = true
         thread = Thread({ loop(screenW, screenH, hz) }, "usb-display-net").also { it.start() }
     }
 
     fun stop() {
         running = false
-        try { socket?.close() } catch (_: IOException) {}
-        thread?.interrupt()
+        val pendingWriter = writer
+        pendingWriter.shutdown()
+        try { pendingWriter.awaitTermination(150, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        val active = socket
+        out = null
+        try { active?.close() } catch (_: IOException) {}
+        val networkThread = thread
+        networkThread?.interrupt()
+        if (networkThread != null && networkThread !== Thread.currentThread()) {
+            try { networkThread.join(1000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        }
+        thread = null
+        pendingWriter.shutdownNow()
     }
 
     private fun loop(screenW: Int, screenH: Int, hz: Int) {
         while (running) {
             val s = Socket()
             try {
-                listener.onState("Connecting to PC…")
+                listener.onState(if (hasConnectedOnce) "Reconnecting..." else "Waiting for PC...")
+                socket = s
                 s.connect(InetSocketAddress("127.0.0.1", port), 1500)
                 s.tcpNoDelay = true
-                socket = s
                 val inp = BufferedInputStream(s.getInputStream(), 256 * 1024)
                 val o = BufferedOutputStream(s.getOutputStream())
                 out = o
@@ -57,17 +75,22 @@ class Connection(private val port: Int, private val listener: Listener) {
                 Protocol.writeFrame(
                     o, Protocol.HELLO, 0, nowUs(), Protocol.helloPayload(screenW, screenH, hz, 0b11)
                 )
+                lastIdrRequestUs.set(0)
+                hasConnectedOnce = true
                 listener.onState("Connected")
                 readLoop(inp, o)
             } catch (e: IOException) {
                 // connection refused (PC not running / tunnel missing), reset, EOF...
             } finally {
-                out = null
+                if (socket === s) {
+                    out = null
+                    socket = null
+                }
                 try { s.close() } catch (_: IOException) {}
                 listener.onDisconnected()
             }
             if (!running) break
-            listener.onState("Waiting for PC (is adb reverse set up?)…")
+            listener.onState(if (hasConnectedOnce) "Reconnecting..." else "Waiting for PC...")
             try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
         }
     }
@@ -81,8 +104,17 @@ class Connection(private val port: Int, private val listener: Listener) {
             if (h.length > buf.size) buf = ByteArray(h.length)
             if (!Protocol.readFully(inp, buf, h.length)) return
             when (h.type) {
-                Protocol.CONFIG -> listener.onConfig(StreamConfig.parse(buf.copyOf(h.length)))
+                Protocol.CONFIG -> try {
+                    listener.onConfig(StreamConfig.parse(buf.copyOf(h.length)))
+                } catch (e: IllegalArgumentException) {
+                    throw IOException("invalid CONFIG packet", e)
+                }
                 Protocol.VIDEO -> listener.onVideo(buf.copyOf(h.length), (h.flags and Protocol.FLAG_KEY) != 0)
+                Protocol.CURSOR -> try {
+                    listener.onCursor(CursorUpdate.parse(h.flags, buf.copyOf(h.length)))
+                } catch (e: IllegalArgumentException) {
+                    throw IOException("invalid cursor packet", e)
+                }
                 Protocol.PING -> synchronized(o) {
                     Protocol.writeFrame(o, Protocol.PONG, 0, nowUs(), buf.copyOf(h.length))
                 }
@@ -101,23 +133,56 @@ class Connection(private val port: Int, private val listener: Listener) {
     }
 
     /** Asks the PC for a fresh keyframe (after decoder reset or dropped input). */
-    fun requestIdr() = send(Protocol.REQ_IDR, ByteArray(0))
+    fun requestIdr(force: Boolean = false) {
+        val now = nowUs()
+        if (force) {
+            lastIdrRequestUs.set(now)
+            send(Protocol.REQ_IDR, ByteArray(0))
+            return
+        }
+        while (true) {
+            val previous = lastIdrRequestUs.get()
+            if (now - previous < 1_000_000) return
+            if (lastIdrRequestUs.compareAndSet(previous, now)) {
+                send(Protocol.REQ_IDR, ByteArray(0))
+                return
+            }
+        }
+    }
 
     fun sendTouch(events: ByteArray, count: Int) {
         val payload = ByteArray(1 + events.size)
         payload[0] = count.toByte()
         System.arraycopy(events, 0, payload, 1, events.size)
-        send(Protocol.TOUCH, payload)
+        send(Protocol.TOUCH_EXT, payload)
+    }
+
+    fun sendScroll(x: Float, y: Float, cursorX: Float, cursorY: Float) {
+        val payload = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putFloat(x).putFloat(y).putFloat(cursorX).putFloat(cursorY).array()
+        send(Protocol.SCROLL, payload)
+    }
+
+    fun sendKey(kind: Int, code: Int, down: Boolean) {
+        val payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .put(kind.toByte()).putShort(code.toShort()).put(if (down) 1 else 0).array()
+        send(Protocol.KEY, payload)
     }
 
     private fun send(type: Int, payload: ByteArray) {
         val o = out ?: return
-        writer.execute {
-            try {
-                synchronized(o) { Protocol.writeFrame(o, type, 0, nowUs(), payload) }
-            } catch (_: IOException) {
-                try { socket?.close() } catch (_: IOException) {}  // read loop will notice and reconnect
+        val target = socket ?: return
+        try {
+            writer.execute {
+                try {
+                    if (socket !== target || out !== o) return@execute
+                    synchronized(o) { Protocol.writeFrame(o, type, 0, nowUs(), payload) }
+                } catch (_: IOException) {
+                    try { target.close() } catch (_: IOException) {}
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // The connection is stopping; its queued writes are no longer relevant.
         }
     }
 

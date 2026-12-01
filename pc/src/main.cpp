@@ -57,8 +57,13 @@ int main(int argc, char** argv) {
     return p;
   };
   server.onClientReady = [&] { encoder.requestKeyframe(); };
+  server.onClientDisconnected = [&] { input.releaseAll(); };
   server.onIdrRequest = [&] { encoder.requestKeyframe(); };
   server.onTouch([&](const proto::TouchEvent* e, int n) { if (cfg.inputEnabled) input.handle(e, n); });
+  server.onScroll([&](float x, float y, float cx, float cy) {
+    if (cfg.inputEnabled) input.scroll(x, y, cx, cy);
+  });
+  server.onKey([&](uint8_t kind, uint16_t code, bool down) { if (cfg.inputEnabled) input.key(kind, code, down); });
   if (!server.start()) { std::fprintf(stderr, "Cannot listen on 127.0.0.1:%d\n", cfg.port); return 1; }
 
   Capture cap;
@@ -111,6 +116,8 @@ int main(int argc, char** argv) {
     if (!server.hasClient()) {  // nothing to stream to: don't burn GPU
       Sleep(50);
     } else {
+      server.sendCursor(mon.rect.left, mon.rect.top, mon.rect.right - mon.rect.left,
+                        mon.rect.bottom - mon.rect.top);
       ID3D11Texture2D* tex = nullptr;
       int r = cap.acquire(1000 / cfg.fps + 2, &tex);
       if (r < 0) {  // ACCESS_LOST: resolution change, secure desktop, GPU reset

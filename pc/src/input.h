@@ -1,5 +1,7 @@
 #pragma once
 #include <windows.h>
+#include <map>
+#include <set>
 #include "protocol.h"
 
 // Injects touch / pen events into Windows, mapped onto one monitor rectangle.
@@ -8,6 +10,9 @@ class InputInjector {
   bool init();
   void setTarget(const RECT& virtualRect) { target_ = virtualRect; }
   void handle(const proto::TouchEvent* ev, int count);
+  void scroll(float x, float y, float cursorX, float cursorY);
+  void key(uint8_t kind, uint16_t code, bool down);
+  void releaseAll();
 
  private:
   POINT map(float nx, float ny) const;
@@ -17,5 +22,9 @@ class InputInjector {
   RECT target_{};
   HSYNTHETICPOINTERDEVICE pen_ = nullptr;
   bool touchOk_ = false;
-  bool mouseLeftDown_ = false;
+  bool mouseLeftDown_ = false, mouseRightDown_ = false;
+  bool penInContact_ = false;
+  POINTER_TYPE_INFO lastPen_{};
+  std::map<uint8_t, POINTER_TOUCH_INFO> activeTouches_;
+  std::set<uint16_t> downKeys_;
 };

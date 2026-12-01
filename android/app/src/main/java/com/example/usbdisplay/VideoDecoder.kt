@@ -1,6 +1,7 @@
 package com.example.usbdisplay
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
@@ -16,11 +17,12 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
     private var outputThread: Thread? = null
     @Volatile private var surface: Surface? = null
     @Volatile private var cfg: StreamConfig? = null
-    private var waitingForKey = true
+    @Volatile private var waitingForKey = true
 
     // Stats (read from the UI thread)
     val renderedFrames = AtomicInteger(0)
     @Volatile var decodeMs = 0.0
+    @Volatile var lastOutputNs = 0L
 
     @Synchronized
     fun setSurface(s: Surface?) {
@@ -39,30 +41,49 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
         release()
         val c = cfg ?: return
         val s = surface ?: return
+        lastOutputNs = 0L
         val mime = if (c.hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val fmt = MediaFormat.createVideoFormat(mime, c.width, c.height)
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, c.fps)
-        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
-        if (Build.VERSION.SDK_INT >= 30) fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        fmt.setInteger(
+            MediaFormat.KEY_MAX_INPUT_SIZE,
+            (c.width.toLong() * c.height * 2).coerceIn(2L * 1024 * 1024, Protocol.MAX_PAYLOAD.toLong()).toInt()
+        )
         if (Build.VERSION.SDK_INT >= 23) {
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)           // real-time
-            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, c.fps.coerceAtLeast(1))
         }
+        var created: MediaCodec? = null
         try {
             val mc = MediaCodec.createDecoderByType(mime)
+            created = mc
+            if (Build.VERSION.SDK_INT >= 30) {
+                val caps = mc.codecInfo.getCapabilitiesForType(mime)
+                if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+            }
             mc.configure(fmt, s, null, 0)
             mc.start()
             codec = mc
+            created = null
             waitingForKey = true
             outputThread = Thread({ drain(mc) }, "usb-display-decode-out").also { it.start() }
             onNeedKeyframe()
         } catch (e: Exception) {
-            codec = null  // surface may be gone or codec unsupported; next CONFIG/surface retries
+            codec = null
+            created?.let {
+                try { it.stop() } catch (_: Exception) {}
+                try { it.release() } catch (_: Exception) {}
+            }
+            android.util.Log.e("UsbDisplay", "Unable to configure video decoder", e)
+            onNeedKeyframe()
         }
     }
 
     @Synchronized
     fun release() {
+        lastOutputNs = 0L
         val mc = codec ?: return
         codec = null
         try { mc.stop() } catch (_: Exception) {}
@@ -74,6 +95,11 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
     /** Called on the network thread for every VIDEO message. */
     fun feed(data: ByteArray, key: Boolean) {
         val mc = codec ?: return
+        if (!hasAnnexBStartCode(data)) {
+            waitingForKey = true
+            onNeedKeyframe()
+            return
+        }
         // After (re)start, throw away delta frames until a keyframe arrives; they can't be decoded.
         if (waitingForKey) {
             if (!key) return
@@ -86,14 +112,24 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
                 onNeedKeyframe()
                 return
             }
-            val buf = mc.getInputBuffer(idx) ?: return
+            val buf = mc.getInputBuffer(idx)
+            if (buf == null) {
+                mc.queueInputBuffer(idx, 0, 0, 0, 0)
+                return
+            }
             buf.clear()
-            if (data.size > buf.capacity()) { mc.queueInputBuffer(idx, 0, 0, 0, 0); return }
+            if (data.size > buf.capacity()) {
+                mc.queueInputBuffer(idx, 0, 0, 0, 0)
+                waitingForKey = true
+                onNeedKeyframe()
+                return
+            }
             buf.put(data)
             // presentationTimeUs = local arrival time, used to measure decode latency on output.
             mc.queueInputBuffer(idx, 0, data.size, System.nanoTime() / 1000, 0)
         } catch (e: Exception) {
             // codec in a bad state (e.g. surface lost); rebuild and resync
+            android.util.Log.w("UsbDisplay", "Decoder input failed; restarting", e)
             restartAsync()
         }
     }
@@ -106,13 +142,33 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
             try {
                 val idx = mc.dequeueOutputBuffer(info, 10_000)
                 if (idx >= 0) {
+                    if (info.size <= 0) {
+                        mc.releaseOutputBuffer(idx, false)
+                        continue
+                    }
                     decodeMs = (System.nanoTime() / 1000 - info.presentationTimeUs) / 1000.0
                     mc.releaseOutputBuffer(idx, true)  // render right away; no vsync-aligned queuing
                     renderedFrames.incrementAndGet()
+                    lastOutputNs = System.nanoTime()
                 }
             } catch (e: Exception) {
+                if (!Thread.currentThread().isInterrupted && codec === mc) {
+                    android.util.Log.w("UsbDisplay", "Decoder output failed", e)
+                    onNeedKeyframe()
+                    restartAsync()
+                }
                 return
             }
         }
+    }
+
+    private fun hasAnnexBStartCode(data: ByteArray): Boolean {
+        if (data.size < 4) return false
+        for (i in 0 until minOf(data.size - 3, 8)) {
+            if (data[i] == 0.toByte() && data[i + 1] == 0.toByte() &&
+                (data[i + 2] == 1.toByte() || data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte())
+            ) return true
+        }
+        return false
     }
 }

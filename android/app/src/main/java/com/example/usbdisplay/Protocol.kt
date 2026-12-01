@@ -18,9 +18,18 @@ object Protocol {
     const val PONG = 0x05
     const val REQ_IDR = 0x06
     const val TOUCH = 0x10
+    const val SCROLL = 0x11
+    const val KEY = 0x12
+    const val TOUCH_EXT = 0x14
+    const val CURSOR = 0x20
 
     const val FLAG_KEY = 1
     const val FLAG_PARAMS = 2
+    const val FLAG_CURSOR_SHAPE = 1
+    const val TOUCH_EVENT_SIZE = 24
+
+    const val KEY_VIRTUAL = 0
+    const val KEY_UNICODE = 1
 
     const val ACTION_DOWN = 0
     const val ACTION_MOVE = 1
@@ -81,13 +90,51 @@ data class StreamConfig(
 ) {
     companion object {
         fun parse(p: ByteArray): StreamConfig {
+            require(p.size == 11) { "invalid CONFIG packet size" }
             val b = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
             val codec = b.get().toInt()
             val w = b.short.toInt() and 0xFFFF
             val h = b.short.toInt() and 0xFFFF
             val f = b.short.toInt() and 0xFFFF
             val br = b.int
+            require(codec in 0..1 && w > 0 && h > 0 && f > 0 && br > 0) { "invalid CONFIG values" }
             return StreamConfig(codec == 1, w, h, f, br)
+        }
+    }
+}
+
+data class CursorUpdate(
+    val x: Float,
+    val y: Float,
+    val visible: Boolean,
+    val shapeChanged: Boolean,
+    val width: Int,
+    val height: Int,
+    val hotX: Int,
+    val hotY: Int,
+    val rgba: ByteArray?,
+) {
+    companion object {
+        fun parse(flags: Int, p: ByteArray): CursorUpdate {
+            require(p.size >= 17) { "short CURSOR packet" }
+            val b = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
+            val x = b.float
+            val y = b.float
+            val visible = b.get().toInt() != 0
+            val w = b.short.toInt() and 0xFFFF
+            val h = b.short.toInt() and 0xFFFF
+            val hotX = b.short.toInt() and 0xFFFF
+            val hotY = b.short.toInt() and 0xFFFF
+            val shapeChanged = (flags and Protocol.FLAG_CURSOR_SHAPE) != 0
+            require(x.isFinite() && y.isFinite() && w <= 256 && h <= 256) { "invalid CURSOR packet" }
+            val pixelCount = w * h
+            require(!shapeChanged || pixelCount * 4 == p.size - 17) { "invalid CURSOR bitmap size" }
+            require(shapeChanged || p.size == 17) { "unexpected cursor bitmap data" }
+            require((w == 0 && h == 0) || hotX < w && hotY < h) { "invalid cursor hotspot" }
+            return CursorUpdate(
+                x.coerceIn(0f, 1f), y.coerceIn(0f, 1f), visible, shapeChanged,
+                w, h, hotX, hotY, if (shapeChanged && pixelCount > 0) p.copyOfRange(17, p.size) else null
+            )
         }
     }
 }

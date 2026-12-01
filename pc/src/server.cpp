@@ -1,12 +1,99 @@
 #include "server.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #include <chrono>
 #include <cstdio>
+#include <algorithm>
+#include <cmath>
+#include <vector>
 
 static uint64_t nowUs() {
   using namespace std::chrono;
   return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static bool validTouch(const proto::TouchEvent& e) {
+  return std::isfinite(e.x) && std::isfinite(e.y) && std::isfinite(e.pressure) &&
+      std::isfinite(e.tilt_x) && std::isfinite(e.tilt_y) &&
+      e.x >= 0.f && e.x <= 1.f && e.y >= 0.f && e.y <= 1.f &&
+      e.pressure >= 0.f && e.pressure <= 1.f &&
+      e.tilt_x >= -90.f && e.tilt_x <= 90.f && e.tilt_y >= -90.f && e.tilt_y <= 90.f;
+}
+
+static bool readCursorShape(HCURSOR cursor, uint16_t& width, uint16_t& height,
+                            uint16_t& hotX, uint16_t& hotY,
+                            std::vector<uint8_t>& rgba) {
+  ICONINFO icon{};
+  if (!GetIconInfo(cursor, &icon)) return false;
+  hotX = (uint16_t)std::min<DWORD>(icon.xHotspot, 65535);
+  hotY = (uint16_t)std::min<DWORD>(icon.yHotspot, 65535);
+  BITMAP bitmap{};
+  bool ok = icon.hbmColor && GetObject(icon.hbmColor, sizeof(bitmap), &bitmap) == sizeof(bitmap);
+  if (ok && bitmap.bmWidth > 0 && bitmap.bmHeight > 0 &&
+      bitmap.bmWidth <= 256 && bitmap.bmHeight <= 256) {
+    width = (uint16_t)bitmap.bmWidth;
+    height = (uint16_t)bitmap.bmHeight;
+    hotX = std::min<uint16_t>(hotX, width - 1);
+    hotY = std::min<uint16_t>(hotY, height - 1);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -(LONG)height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    std::vector<uint8_t> bgra((size_t)width * height * 4);
+    HDC dc = GetDC(nullptr);
+    ok = dc && GetDIBits(dc, icon.hbmColor, 0, height, bgra.data(), &info, DIB_RGB_COLORS) == height;
+    if (dc) ReleaseDC(nullptr, dc);
+    if (ok) {
+      rgba.resize(bgra.size());
+      bool hasAlpha = false;
+      for (size_t i = 3; i < bgra.size(); i += 4) hasAlpha |= bgra[i] != 0;
+      std::vector<uint8_t> andMask;
+      bool hasAndMask = false;
+      if (!hasAlpha && icon.hbmMask) {
+        struct MaskInfo {
+          BITMAPINFOHEADER header;
+          RGBQUAD colors[2];
+        } maskInfo{};
+        maskInfo.header.biSize = sizeof(BITMAPINFOHEADER);
+        maskInfo.header.biWidth = width;
+        maskInfo.header.biHeight = -(LONG)height;
+        maskInfo.header.biPlanes = 1;
+        maskInfo.header.biBitCount = 1;
+        maskInfo.header.biCompression = BI_RGB;
+        maskInfo.colors[1] = {255, 255, 255, 0};
+        const size_t stride = ((width + 31) / 32) * 4;
+        andMask.resize(stride * height);
+        HDC maskDc = GetDC(nullptr);
+        hasAndMask = maskDc &&
+            GetDIBits(maskDc, icon.hbmMask, 0, height, andMask.data(),
+                      reinterpret_cast<BITMAPINFO*>(&maskInfo), DIB_RGB_COLORS) == height;
+        if (maskDc) ReleaseDC(nullptr, maskDc);
+      }
+      for (size_t i = 0; i < bgra.size(); i += 4) {
+        rgba[i] = bgra[i + 2];
+        rgba[i + 1] = bgra[i + 1];
+        rgba[i + 2] = bgra[i];
+        if (hasAlpha) rgba[i + 3] = bgra[i + 3];
+        else if (hasAndMask) {
+          size_t pixel = i / 4;
+          size_t row = pixel / width, col = pixel % width;
+          bool transparent = (andMask[row * (((width + 31) / 32) * 4) + col / 8] & (0x80 >> (col % 8))) != 0;
+          rgba[i + 3] = transparent ? 0 : 255;
+        } else rgba[i + 3] = 255;
+      }
+    }
+  } else {
+    width = height = hotX = hotY = 0;
+    rgba.clear();
+    ok = true;  // A monochrome cursor uses the Android fallback pointer.
+  }
+  if (icon.hbmColor) DeleteObject(icon.hbmColor);
+  if (icon.hbmMask) DeleteObject(icon.hbmMask);
+  return ok;
 }
 
 static bool sendAll(SOCKET s, const uint8_t* p, size_t n) {
@@ -78,6 +165,7 @@ void Server::acceptLoop() {
 
     { std::lock_guard<std::mutex> l(mu_); q_.clear(); }
     clientAlive_ = true;
+    ++clientGeneration_;
     stats_.connected = true;
     std::printf("[net] client connected\n");
 
@@ -93,6 +181,7 @@ void Server::acceptLoop() {
     clientAlive_ = false;
     cv_.notify_all();
     tx.join();
+    if (onClientDisconnected) onClientDisconnected();
     shutdown(c, SD_BOTH);
     closesocket(c);
     stats_.connected = false;
@@ -128,11 +217,51 @@ void Server::readerLoop(uintptr_t sock) {
       case proto::TOUCH:
         if (touch_ && h.length >= 1) {
           int n = payload[0];
-          if ((size_t)n * sizeof(proto::TouchEvent) + 1 <= payload.size()) {
+          if ((size_t)n * sizeof(proto::TouchEventV1) + 1 == payload.size()) {
+            std::vector<proto::TouchEvent> ev(n);
+            for (int i = 0; i < n; ++i) {
+              proto::TouchEventV1 old{};
+              std::memcpy(&old, payload.data() + 1 + i * sizeof(old), sizeof(old));
+              ev[i] = {old.id, old.action, old.tool, old.buttons, old.x, old.y, old.pressure, 0.f, 0.f};
+            }
+            ev.erase(std::remove_if(ev.begin(), ev.end(), [](const auto& event) {
+              return !validTouch(event);
+            }), ev.end());
+            if (!ev.empty()) touch_(ev.data(), (int)ev.size());
+          }
+        }
+        break;
+      case proto::TOUCH_EXT:
+        if (touch_ && h.length >= 1) {
+          int n = payload[0];
+          if ((size_t)n * sizeof(proto::TouchEvent) + 1 == payload.size()) {
             std::vector<proto::TouchEvent> ev(n);
             std::memcpy(ev.data(), payload.data() + 1, n * sizeof(proto::TouchEvent));
-            touch_(ev.data(), n);
+            ev.erase(std::remove_if(ev.begin(), ev.end(), [](const auto& event) {
+              return !validTouch(event);
+            }), ev.end());
+            if (!ev.empty()) touch_(ev.data(), (int)ev.size());
           }
+        }
+        break;
+      case proto::SCROLL:
+        if (h.length == 16 && scroll_) {
+          float x, y, cursorX, cursorY;
+          std::memcpy(&x, payload.data(), 4);
+          std::memcpy(&y, payload.data() + 4, 4);
+          std::memcpy(&cursorX, payload.data() + 8, 4);
+          std::memcpy(&cursorY, payload.data() + 12, 4);
+          if (std::isfinite(x) && std::isfinite(y) && std::isfinite(cursorX) && std::isfinite(cursorY) &&
+              cursorX >= 0.f && cursorX <= 1.f && cursorY >= 0.f && cursorY <= 1.f)
+            scroll_(std::clamp(x, -100.f, 100.f), std::clamp(y, -100.f, 100.f), cursorX, cursorY);
+        }
+        break;
+      case proto::KEY:
+        if (h.length == 4 && key_) {
+          uint16_t code;
+          std::memcpy(&code, payload.data() + 1, 2);
+          if (payload[0] <= proto::UNICODE_KEY)
+            key_(payload[0], code, payload[3] != 0);
         }
         break;
       default: break;
@@ -168,6 +297,67 @@ void Server::enqueue(std::vector<uint8_t>&& frame, bool droppable) {
   std::lock_guard<std::mutex> l(mu_);
   q_.push_back({std::move(frame), droppable});
   cv_.notify_one();
+}
+
+void Server::enqueueCursor(std::vector<uint8_t>&& frame) {
+  std::lock_guard<std::mutex> l(mu_);
+  for (auto it = q_.begin(); it != q_.end();) {
+    proto::Header h{};
+    if (it->bytes.size() >= sizeof(h)) std::memcpy(&h, it->bytes.data(), sizeof(h));
+    if (it->bytes.size() >= sizeof(h) && h.type == proto::CURSOR) it = q_.erase(it);
+    else ++it;
+  }
+  q_.push_back({std::move(frame), false});
+  cv_.notify_one();
+}
+
+void Server::sendCursor(int monitorX, int monitorY, int width, int height) {
+  if (!clientAlive_ || width <= 0 || height <= 0) return;
+  static HCURSOR cachedCursor = nullptr;
+  static uint16_t shapeWidth = 0, shapeHeight = 0, hotX = 0, hotY = 0;
+  static std::vector<uint8_t> shape;
+  static int lastX = -1, lastY = -1;
+  static bool lastVisible = false;
+  static uint64_t previousGeneration = 0;
+  const uint64_t generation = clientGeneration_.load();
+  if (generation != previousGeneration) {
+    lastX = lastY = -1;
+    lastVisible = false;
+    previousGeneration = generation;
+  }
+  CURSORINFO ci{sizeof(ci)};
+  if (!GetCursorInfo(&ci)) return;
+  bool visible = (ci.flags & CURSOR_SHOWING) != 0 &&
+      ci.ptScreenPos.x >= monitorX && ci.ptScreenPos.y >= monitorY &&
+      ci.ptScreenPos.x < monitorX + width && ci.ptScreenPos.y < monitorY + height;
+  float x = std::clamp((ci.ptScreenPos.x - monitorX) / (float)std::max(1, width - 1), 0.f, 1.f);
+  float y = std::clamp((ci.ptScreenPos.y - monitorY) / (float)std::max(1, height - 1), 0.f, 1.f);
+  bool shapeChanged = ci.hCursor != cachedCursor;
+  bool sendShape = shapeChanged || lastX == -1;
+  if (shapeChanged) {
+    cachedCursor = ci.hCursor;
+    if (!readCursorShape(ci.hCursor, shapeWidth, shapeHeight, hotX, hotY, shape)) {
+      shapeWidth = shapeHeight = hotX = hotY = 0;
+      shape.clear();
+    }
+  }
+  int px = (int)(x * 65535), py = (int)(y * 65535);
+  if (!sendShape && visible == lastVisible && px == lastX && py == lastY) return;
+  lastVisible = visible;
+  lastX = px;
+  lastY = py;
+
+  std::vector<uint8_t> payload(17 + (sendShape ? shape.size() : 0));
+  std::memcpy(payload.data(), &x, 4);
+  std::memcpy(payload.data() + 4, &y, 4);
+  payload[8] = visible ? 1 : 0;
+  std::memcpy(payload.data() + 9, &shapeWidth, 2);
+  std::memcpy(payload.data() + 11, &shapeHeight, 2);
+  std::memcpy(payload.data() + 13, &hotX, 2);
+  std::memcpy(payload.data() + 15, &hotY, 2);
+  if (sendShape && !shape.empty()) std::memcpy(payload.data() + 17, shape.data(), shape.size());
+  enqueueCursor(proto::makeFrame(proto::CURSOR, sendShape ? proto::CURSOR_SHAPE : 0,
+                                 nowUs(), payload.data(), (uint32_t)payload.size()));
 }
 
 void Server::sendVideo(const uint8_t* data, size_t len, bool key, uint64_t ptsUs) {

@@ -12,12 +12,15 @@ constexpr size_t kHeaderSize = 16;
 enum Type : uint8_t {
   HELLO = 0x01, CONFIG = 0x02, VIDEO = 0x03,
   PING = 0x04, PONG = 0x05, REQ_IDR = 0x06,
-  TOUCH = 0x10,
+  TOUCH = 0x10, SCROLL = 0x11, KEY = 0x12, TOUCH_EXT = 0x14,
+  CURSOR = 0x20,
 };
 
 enum VideoFlags : uint8_t { FLAG_KEY = 1, FLAG_PARAMS = 2 };
+enum CursorFlags : uint8_t { CURSOR_SHAPE = 1 };
 enum Action : uint8_t { DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, HOVER = 4 };
 enum Tool : uint8_t { FINGER = 0, STYLUS = 1, ERASER = 2, MOUSE = 3 };
+enum KeyKind : uint8_t { VIRTUAL_KEY = 0, UNICODE_KEY = 1 };
 
 #pragma pack(push, 1)
 struct Header {
@@ -29,11 +32,16 @@ struct Header {
 };
 struct TouchEvent {
   uint8_t id, action, tool, buttons;
+  float x, y, pressure, tilt_x, tilt_y;
+};
+struct TouchEventV1 {
+  uint8_t id, action, tool, buttons;
   float x, y, pressure;
 };
 #pragma pack(pop)
 static_assert(sizeof(Header) == kHeaderSize);
-static_assert(sizeof(TouchEvent) == 16);
+static_assert(sizeof(TouchEvent) == 24);
+static_assert(sizeof(TouchEventV1) == 16);
 
 // Windows is little-endian, as is the wire format, so structs are sent as-is.
 inline std::vector<uint8_t> makeFrame(Type t, uint8_t flags, uint64_t pts,
