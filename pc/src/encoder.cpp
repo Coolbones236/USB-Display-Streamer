@@ -173,9 +173,10 @@ bool Encoder::encode(ID3D11Texture2D* src, uint64_t ptsUs,
   }
 
   D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
-  outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-  outputDesc.Texture2D.MipSlice = 0;
-  outputDesc.Texture2D.ArraySlice = slice;
+  outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+  outputDesc.Texture2DArray.MipSlice = 0;
+  outputDesc.Texture2DArray.FirstArraySlice = slice;
+  outputDesc.Texture2DArray.ArraySize = 1;
   Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outputView;
   hr = videoDevice_->CreateVideoProcessorOutputView(
       dst, processorEnumerator_.Get(), &outputDesc, &outputView);
