@@ -23,3 +23,23 @@ target_link_libraries(usb-display PRIVATE
   d3d11 dxgi ws2_32 user32 gdi32)
 target_compile_definitions(usb-display PRIVATE
   WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(config-validation-test tests/config_validation.cpp src/config.cpp)
+  target_include_directories(config-validation-test PRIVATE src)
+  set_target_properties(config-validation-test PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+  add_test(NAME config-validation COMMAND config-validation-test)
+
+  if(WIN32)
+    add_executable(server-lifecycle-test tests/server_lifecycle.cpp src/server.cpp)
+    target_include_directories(server-lifecycle-test PRIVATE src)
+    set_target_properties(server-lifecycle-test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+    target_link_libraries(server-lifecycle-test PRIVATE ws2_32 user32 gdi32)
+    target_compile_definitions(server-lifecycle-test PRIVATE
+      WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    add_test(NAME server-shutdown-connected-client COMMAND server-lifecycle-test)
+  endif()
+endif()

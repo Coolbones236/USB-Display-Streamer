@@ -19,7 +19,7 @@ forwards to the PC. All integers are **little-endian**.
 | Type | Name   | Dir  | Payload |
 |-----:|--------|------|---------|
 | 0x01 | HELLO  | A→PC | `u16 width, u16 height, u16 refresh_hz, u8 codec_mask` (bit0 H.264, bit1 HEVC) |
-| 0x02 | CONFIG | PC→A | `u8 codec (0=H264,1=HEVC), u16 width, u16 height, u16 fps, u32 bitrate_kbps` |
+| 0x02 | CONFIG | PC→A | `u8 codec (0=H264,1=HEVC), u16 width, u16 height, u16 fps, u32 bitrate_kbps, u16 port` |
 | 0x03 | VIDEO  | PC→A | Annex-B NAL units. flags: bit0 = keyframe, bit1 = contains SPS/PPS/VPS |
 | 0x04 | PING   | both | `u64 echo_token` (sender's pts_us) |
 | 0x05 | PONG   | both | same payload as the PING it answers |
@@ -69,8 +69,13 @@ Dimensions are limited to 256x256.
 
 ## Session flow
 
-1. Android connects, sends HELLO.
-2. PC replies CONFIG, then forces an IDR keyframe with parameter sets and sends cursor updates.
+1. Android connects to the configured port and sends HELLO. Its codec mask advertises H.264 and/or
+   HEVC only when a matching MediaCodec decoder is available. The PC rejects a connection if the
+   configured codec is not advertised. Until capture and the configured NVENC encoder are ready,
+   the PC closes early connections; Android's retry loop reconnects once streaming is available.
+2. PC replies CONFIG, including the listener port, then forces an IDR keyframe with parameter sets
+   and sends cursor updates. A requested IDR uses the most recently captured desktop image even if
+   the desktop has remained static.
 3. PC streams VIDEO; both sides exchange PING/PONG every second for RTT.
 4. On disconnect (either side) the PC returns to `accept()`; Android retries every 1 s and shows
    waiting/reconnecting status. Android requests IDR after decoder/surface reset, malformed video,
@@ -81,3 +86,6 @@ Dimensions are limited to 256x256.
 - Zero B-frames, no lookahead, infinite GOP with on-demand IDR (REQ_IDR) or periodic intra refresh.
 - The PC keeps at most 2 encoded frames queued. If the socket backs up, drop stale
   frames and request an IDR so the decoder resyncs.
+- Port defaults to 27183. `scripts/run.ps1` reads `[net] port`, forwards that port to Android when
+  launching the app, creates the matching `adb reverse`, and starts the PC with the selected
+  `--serial`. When launched manually, Android uses the port extra if supplied or 27183 otherwise.

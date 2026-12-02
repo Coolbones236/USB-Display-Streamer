@@ -11,6 +11,10 @@ extern "C" {
 Encoder::~Encoder() { shutdown(); }
 
 void Encoder::shutdown() {
+  processor_.Reset();
+  processorEnumerator_.Reset();
+  videoContext_.Reset();
+  videoDevice_.Reset();
   av_packet_free(&pkt_);
   av_frame_free(&frame_);
   avcodec_free_context(&cc_);
@@ -22,8 +26,15 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
                    int bitrateKbps, bool hevc) {
   shutdown();
   ctx_ = ctx;
+  width_ = w;
+  height_ = h;
   forceIdr_ = true;
   frameIndex_ = 0;
+
+  if ((w & 1) || (h & 1)) {
+    std::fprintf(stderr, "NV12 encoding requires even dimensions (got %dx%d)\n", w, h);
+    return false;
+  }
 
   const AVCodec* codec = avcodec_find_encoder_by_name(hevc ? "hevc_nvenc" : "h264_nvenc");
   if (!codec) { std::fprintf(stderr, "NVENC encoder not found in this FFmpeg build\n"); return false; }
@@ -37,19 +48,69 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
   if (av_hwdevice_ctx_init(hwDevice_) < 0) return false;
 
   hwFrames_ = av_hwframe_ctx_alloc(hwDevice_);
+  if (!hwFrames_) {
+    std::fprintf(stderr, "D3D11 NV12 frame pool allocation failed\n");
+    return false;
+  }
   auto* fc = (AVHWFramesContext*)hwFrames_->data;
   fc->format = AV_PIX_FMT_D3D11;
-  // TODO(verify): NVENC accepts BGR0 D3D11 frames on current FFmpeg. If init fails, switch to
-  // NV12 and convert with a D3D11 video processor (ID3D11VideoContext::VideoProcessorBlt).
-  fc->sw_format = AV_PIX_FMT_BGR0;
+  fc->sw_format = AV_PIX_FMT_NV12;
   fc->width = w;
   fc->height = h;
   fc->initial_pool_size = 4;
   auto* hwctx = (AVD3D11VAFramesContext*)fc->hwctx;
   hwctx->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-  if (av_hwframe_ctx_init(hwFrames_) < 0) return false;
+  int rc = av_hwframe_ctx_init(hwFrames_);
+  if (rc < 0) {
+    char err[128];
+    av_strerror(rc, err, sizeof err);
+    std::fprintf(stderr, "NV12 D3D11 frame pool initialization failed: %s\n", err);
+    return false;
+  }
+
+  if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&videoDevice_))) ||
+      FAILED(ctx->QueryInterface(IID_PPV_ARGS(&videoContext_)))) {
+    std::fprintf(stderr, "D3D11 video processor interfaces are unavailable\n");
+    return false;
+  }
+  D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+  content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+  content.InputFrameRate = {static_cast<UINT>(fps), 1};
+  content.InputWidth = static_cast<UINT>(w);
+  content.InputHeight = static_cast<UINT>(h);
+  content.OutputFrameRate = {static_cast<UINT>(fps), 1};
+  content.OutputWidth = static_cast<UINT>(w);
+  content.OutputHeight = static_cast<UINT>(h);
+  content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+  HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&content, &processorEnumerator_);
+  if (FAILED(hr)) {
+    std::fprintf(stderr, "D3D11 video processor enumerator creation failed (0x%08lx)\n",
+                 static_cast<unsigned long>(hr));
+    return false;
+  }
+  UINT inputSupport = 0, outputSupport = 0;
+  hr = processorEnumerator_->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &inputSupport);
+  if (FAILED(hr) || !(inputSupport & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+    std::fprintf(stderr, "D3D11 video processor does not support BGRA input\n");
+    return false;
+  }
+  hr = processorEnumerator_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &outputSupport);
+  if (FAILED(hr) || !(outputSupport & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
+    std::fprintf(stderr, "D3D11 video processor does not support NV12 output\n");
+    return false;
+  }
+  hr = videoDevice_->CreateVideoProcessor(processorEnumerator_.Get(), 0, &processor_);
+  if (FAILED(hr)) {
+    std::fprintf(stderr, "D3D11 video processor creation failed (0x%08lx)\n",
+                 static_cast<unsigned long>(hr));
+    return false;
+  }
 
   cc_ = avcodec_alloc_context3(codec);
+  if (!cc_) {
+    std::fprintf(stderr, "NVENC context allocation failed\n");
+    return false;
+  }
   cc_->width = w;
   cc_->height = h;
   cc_->time_base = {1, fps};
@@ -72,7 +133,7 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
   av_dict_set(&o, "zerolatency", "1", 0);
   av_dict_set(&o, "delay", "0", 0);
   av_dict_set(&o, "forced-idr", "1", 0);
-  int rc = avcodec_open2(cc_, codec, &o);
+  rc = avcodec_open2(cc_, codec, &o);
   av_dict_free(&o);
   if (rc < 0) {
     char err[128];
@@ -82,6 +143,10 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
   }
   frame_ = av_frame_alloc();
   pkt_ = av_packet_alloc();
+  if (!frame_ || !pkt_) {
+    std::fprintf(stderr, "Encoder frame or packet allocation failed\n");
+    return false;
+  }
   return true;
 }
 
@@ -93,11 +158,51 @@ bool Encoder::encode(ID3D11Texture2D* src, uint64_t ptsUs,
   // frame_->data[0] = ID3D11Texture2D (array), frame_->data[1] = array slice index.
   auto* dst = (ID3D11Texture2D*)frame_->data[0];
   UINT slice = (UINT)(intptr_t)frame_->data[1];
-  ctx_->CopySubresourceRegion(dst, slice, 0, 0, 0, src, 0, nullptr);
+  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
+  inputDesc.FourCC = 0;
+  inputDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+  inputDesc.Texture2D.MipSlice = 0;
+  inputDesc.Texture2D.ArraySlice = 0;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> inputView;
+  HRESULT hr = videoDevice_->CreateVideoProcessorInputView(
+      src, processorEnumerator_.Get(), &inputDesc, &inputView);
+  if (FAILED(hr)) {
+    std::fprintf(stderr, "D3D11 BGRA input view creation failed (0x%08lx)\n",
+                 static_cast<unsigned long>(hr));
+    return false;
+  }
+
+  D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
+  outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+  outputDesc.Texture2DArray.MipSlice = 0;
+  outputDesc.Texture2DArray.FirstArraySlice = slice;
+  outputDesc.Texture2DArray.ArraySize = 1;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outputView;
+  hr = videoDevice_->CreateVideoProcessorOutputView(
+      dst, processorEnumerator_.Get(), &outputDesc, &outputView);
+  if (FAILED(hr)) {
+    std::fprintf(stderr, "D3D11 NV12 output view creation failed (0x%08lx)\n",
+                 static_cast<unsigned long>(hr));
+    return false;
+  }
+
+  RECT rect{0, 0, width_, height_};
+  videoContext_->VideoProcessorSetStreamSourceRect(processor_.Get(), 0, TRUE, &rect);
+  videoContext_->VideoProcessorSetStreamDestRect(processor_.Get(), 0, TRUE, &rect);
+  videoContext_->VideoProcessorSetOutputTargetRect(processor_.Get(), TRUE, &rect);
+  D3D11_VIDEO_PROCESSOR_STREAM stream{};
+  stream.Enable = TRUE;
+  stream.pInputSurface = inputView.Get();
+  hr = videoContext_->VideoProcessorBlt(processor_.Get(), outputView.Get(),
+                                        static_cast<UINT>(frameIndex_), 1, &stream);
+  if (FAILED(hr)) {
+    std::fprintf(stderr, "D3D11 BGRA-to-NV12 conversion failed (0x%08lx)\n",
+                 static_cast<unsigned long>(hr));
+    return false;
+  }
 
   frame_->pts = frameIndex_++;
-  frame_->pict_type = forceIdr_ ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-  forceIdr_ = false;
+  frame_->pict_type = forceIdr_.exchange(false) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 
   if (avcodec_send_frame(cc_, frame_) < 0) return false;
   for (;;) {

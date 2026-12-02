@@ -10,5 +10,5 @@ struct Config {
   bool inputEnabled = true;
 };
 
-// Loads a simple INI file; missing keys keep defaults. Returns false if the file can't be opened.
-bool loadConfig(const std::string& path, Config& cfg);
+// Loads a validated INI file. Missing keys keep defaults; errors identify the offending key.
+bool loadConfig(const std::string& path, Config& cfg, std::string& error);

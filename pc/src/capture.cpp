@@ -3,6 +3,7 @@
 using Microsoft::WRL::ComPtr;
 
 bool Capture::init(const std::wstring& gdiName) {
+  lastFrame_.Reset();
   dup_.Reset();
   ctx_.Reset();
   dev_.Reset();
@@ -66,6 +67,26 @@ int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
   }
   ComPtr<ID3D11Texture2D> t;
   if (FAILED(res.As(&t))) { releaseFrame(); return -1; }
+  D3D11_TEXTURE2D_DESC desc{};
+  t->GetDesc(&desc);
+  desc.BindFlags = 0;
+  desc.MiscFlags = 0;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.CPUAccessFlags = 0;
+  ComPtr<ID3D11Texture2D> cached;
+  if (!lastFrame_ || [&] {
+        D3D11_TEXTURE2D_DESC cachedDesc{};
+        lastFrame_->GetDesc(&cachedDesc);
+        return cachedDesc.Width != desc.Width || cachedDesc.Height != desc.Height ||
+            cachedDesc.Format != desc.Format;
+      }()) {
+    if (FAILED(dev_->CreateTexture2D(&desc, nullptr, &cached))) {
+      releaseFrame();
+      return -1;
+    }
+    lastFrame_ = cached;
+  }
+  ctx_->CopyResource(lastFrame_.Get(), t.Get());
   *tex = t.Detach();  // caller must Release() after use
   return 1;
 }

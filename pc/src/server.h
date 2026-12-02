@@ -47,6 +47,7 @@ class Server {
   void acceptLoop();
   void senderLoop(uintptr_t sock);
   void readerLoop(uintptr_t sock);
+  void closeClient(uintptr_t sock);
   void enqueue(std::vector<uint8_t>&& frame, bool droppable);
   void enqueueCursor(std::vector<uint8_t>&& frame);
 
@@ -56,9 +57,12 @@ class Server {
   ScrollHandler scroll_;
   KeyHandler key_;
   uintptr_t listen_ = ~0ull;
+  uintptr_t activeClient_ = ~0ull;
+  bool wsaStarted_ = false;
   std::atomic<bool> running_{false};
   std::thread acceptThread_;
 
+  std::mutex socketMu_;
   std::mutex mu_;
   std::condition_variable cv_;
   struct Item { std::vector<uint8_t> bytes; bool droppable; };

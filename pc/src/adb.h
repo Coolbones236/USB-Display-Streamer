@@ -2,12 +2,12 @@
 #include <string>
 
 namespace adb {
-enum class State { NoAdb, NoDevice, Unauthorized, Offline, Ready };
+enum class State { NoAdb, NoDevice, Unauthorized, Offline, Ambiguous, Ready };
 const char* describe(State s);
 
-// Queries `adb devices` and reports the state of the first device.
-State deviceState();
+// Queries `adb devices`; an empty requested serial is accepted only with one device.
+State deviceState(const std::string& requestedSerial, std::string& activeSerial);
 
-// Runs `adb reverse tcp:<port> tcp:<port>`. Safe to call repeatedly (e.g. after replug).
-bool ensureReverse(int port);
+// Runs `adb -s <serial> reverse tcp:<port> tcp:<port>`.
+bool ensureReverse(int port, const std::string& serial);
 }  // namespace adb
