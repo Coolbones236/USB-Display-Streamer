@@ -67,5 +67,5 @@ usb-display/
 
 - Settings UI is a config file plus overlay readout (no GUI yet); `config.ini` changes need a restart.
 - No audio, no Wi-Fi, no HDR, no palm rejection tuning.
-- Encoder uses D3D11 hardware frames with BGR0 input; if your FFmpeg build rejects that, fall back
-  to a `scale_cuda`/NV12 conversion (see `TODO(verify)` in `encoder.cpp`).
+- Encoder converts captured BGRA frames to NV12 with the D3D11 video processor before NVENC
+  encoding; the adapter must support BGRA video-processor input and NV12 output.
