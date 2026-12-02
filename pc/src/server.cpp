@@ -119,16 +119,32 @@ static bool recvAll(SOCKET s, uint8_t* p, size_t n) {
 bool Server::start() {
   WSADATA wsa;
   if (WSAStartup(MAKEWORD(2, 2), &wsa)) return false;
+  wsaStarted_ = true;
   SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (ls == INVALID_SOCKET) return false;
+  if (ls == INVALID_SOCKET) { WSACleanup(); wsaStarted_ = false; return false; }
+  u_long nonblocking = 1;
+  if (ioctlsocket(ls, FIONBIO, &nonblocking) == SOCKET_ERROR) {
+    closesocket(ls);
+    WSACleanup();
+    wsaStarted_ = false;
+    return false;
+  }
   BOOL on = TRUE;
   setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof on);
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons((u_short)port_);
   inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);  // adb reverse lands on loopback; never expose to LAN
-  if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) { closesocket(ls); return false; }
-  listen_ = ls;
+  if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) {
+    closesocket(ls);
+    WSACleanup();
+    wsaStarted_ = false;
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> l(socketMu_);
+    listen_ = ls;
+  }
   running_ = true;
   acceptThread_ = std::thread(&Server::acceptLoop, this);
   return true;
@@ -136,30 +152,100 @@ bool Server::start() {
 
 void Server::stop() {
   running_ = false;
-  if (listen_ != ~0ull) { closesocket((SOCKET)listen_); listen_ = ~0ull; }
+  clientAlive_ = false;
+  SOCKET ls = INVALID_SOCKET, client = INVALID_SOCKET;
+  {
+    std::lock_guard<std::mutex> l(socketMu_);
+    if (listen_ != ~0ull) {
+      ls = (SOCKET)listen_;
+      listen_ = ~0ull;
+    }
+    if (activeClient_ != ~0ull) {
+      client = (SOCKET)activeClient_;
+      activeClient_ = ~0ull;
+    }
+  }
+  if (ls != INVALID_SOCKET) { shutdown(ls, SD_BOTH); closesocket(ls); }
+  if (client != INVALID_SOCKET) { shutdown(client, SD_BOTH); closesocket(client); }
   cv_.notify_all();
   if (acceptThread_.joinable()) acceptThread_.join();
+  if (wsaStarted_) { WSACleanup(); wsaStarted_ = false; }
+}
+
+void Server::closeClient(uintptr_t sock) {
+  SOCKET c = INVALID_SOCKET;
+  {
+    std::lock_guard<std::mutex> l(socketMu_);
+    if (activeClient_ == sock) {
+      c = (SOCKET)activeClient_;
+      activeClient_ = ~0ull;
+    }
+  }
+  if (c != INVALID_SOCKET) {
+    shutdown(c, SD_BOTH);
+    closesocket(c);
+  }
 }
 
 void Server::acceptLoop() {
+  SOCKET ls;
+  {
+    std::lock_guard<std::mutex> l(socketMu_);
+    ls = listen_ == ~0ull ? INVALID_SOCKET : (SOCKET)listen_;
+  }
+  if (ls == INVALID_SOCKET) return;
   while (running_) {
-    SOCKET c = accept((SOCKET)listen_, nullptr, nullptr);
+    SOCKET c = accept(ls, nullptr, nullptr);
     if (c == INVALID_SOCKET) { if (running_) Sleep(100); continue; }
+    {
+      std::lock_guard<std::mutex> l(socketMu_);
+      if (!running_) { closesocket(c); break; }
+      activeClient_ = c;
+    }
+    u_long blocking = 0;
+    if (ioctlsocket(c, FIONBIO, &blocking) == SOCKET_ERROR) {
+      closeClient(c);
+      continue;
+    }
     BOOL nd = TRUE;
     setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof nd);
     int sndbuf = 256 * 1024;  // small kernel buffer so backpressure shows up quickly
     setsockopt(c, SOL_SOCKET, SO_SNDBUF, (const char*)&sndbuf, sizeof sndbuf);
+    DWORD ioTimeout = 1500;
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&ioTimeout, sizeof ioTimeout);
 
-    // Expect HELLO first (we only use it to know the client is speaking our protocol).
+    // Validate HELLO and the configured codec before marking the client ready.
     uint8_t hb[proto::kHeaderSize];
     proto::Header h;
     DWORD to = 3000;
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
-    if (!recvAll(c, hb, sizeof hb)) { closesocket(c); continue; }
+    if (!recvAll(c, hb, sizeof hb)) { closeClient(c); continue; }
     std::memcpy(&h, hb, sizeof h);
-    if (h.magic != proto::kMagic || h.type != proto::HELLO || h.length > 64) { closesocket(c); continue; }
+    if (h.magic != proto::kMagic || h.type != proto::HELLO || h.length != 7) {
+      closeClient(c);
+      continue;
+    }
     std::vector<uint8_t> hello(h.length);
-    if (h.length && !recvAll(c, hello.data(), h.length)) { closesocket(c); continue; }
+    if (!recvAll(c, hello.data(), h.length)) { closeClient(c); continue; }
+    uint16_t screenWidth, screenHeight, refreshHz;
+    std::memcpy(&screenWidth, hello.data(), 2);
+    std::memcpy(&screenHeight, hello.data() + 2, 2);
+    std::memcpy(&refreshHz, hello.data() + 4, 2);
+    const uint8_t codecMask = hello[6];
+    if (!screenWidth || !screenHeight || !refreshHz || !codecMask || (codecMask & ~0x03)) {
+      closeClient(c);
+      continue;
+    }
+    auto cfg = makeConfig ? makeConfig() : std::vector<uint8_t>{};
+    if (cfg.empty()) {
+      closeClient(c);
+      continue;
+    }
+    if (cfg[0] > 1 || !(codecMask & (1u << cfg[0]))) {
+      std::printf("[net] client does not support configured codec\n");
+      closeClient(c);
+      continue;
+    }
     to = 0;  // blocking reads from here on
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
 
@@ -169,10 +255,7 @@ void Server::acceptLoop() {
     stats_.connected = true;
     std::printf("[net] client connected\n");
 
-    if (makeConfig) {
-      auto cfg = makeConfig();
-      enqueue(proto::makeFrame(proto::CONFIG, 0, nowUs(), cfg.data(), (uint32_t)cfg.size()), false);
-    }
+    enqueue(proto::makeFrame(proto::CONFIG, 0, nowUs(), cfg.data(), (uint32_t)cfg.size()), false);
     if (onClientReady) onClientReady();
 
     std::thread tx(&Server::senderLoop, this, (uintptr_t)c);
@@ -182,8 +265,7 @@ void Server::acceptLoop() {
     cv_.notify_all();
     tx.join();
     if (onClientDisconnected) onClientDisconnected();
-    shutdown(c, SD_BOTH);
-    closesocket(c);
+    closeClient(c);
     stats_.connected = false;
     std::printf("[net] client disconnected\n");
   }

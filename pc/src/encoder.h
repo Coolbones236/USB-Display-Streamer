@@ -26,6 +26,7 @@ class Encoder {
   // Calls `sink` for each resulting packet. Returns false on a fatal error.
   bool encode(ID3D11Texture2D* src, uint64_t ptsUs, const std::function<void(EncodedPacket&&)>& sink);
   void requestKeyframe() { forceIdr_ = true; }
+  bool keyframePending() const { return forceIdr_.load(); }
 
  private:
   void shutdown();

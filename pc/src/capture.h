@@ -13,6 +13,7 @@ class Capture {
   // (valid until releaseFrame()). Returns 1 = new frame, 0 = timeout, -1 = fatal (re-init needed).
   int acquire(UINT timeoutMs, ID3D11Texture2D** tex);
   void releaseFrame();
+  ID3D11Texture2D* lastFrame() const { return lastFrame_.Get(); }
 
   ID3D11Device* device() const { return dev_.Get(); }
   ID3D11DeviceContext* context() const { return ctx_.Get(); }
@@ -23,6 +24,7 @@ class Capture {
   Microsoft::WRL::ComPtr<ID3D11Device> dev_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;
   Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dup_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> lastFrame_;
   bool frameHeld_ = false;
   int w_ = 0, h_ = 0;
 };

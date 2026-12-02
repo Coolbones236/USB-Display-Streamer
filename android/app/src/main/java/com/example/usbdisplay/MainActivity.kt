@@ -28,7 +28,6 @@ import android.widget.TextView
 
 class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
-    private val port = 27183  // must match config.ini [net] port
     private val ui = Handler(Looper.getMainLooper())
 
     private lateinit var root: FrameLayout
@@ -92,6 +91,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         }
         goImmersive()
 
+        val port = intent.getIntExtra("port", 27183).takeIf { it in 1..65535 } ?: 27183
         conn = Connection(port, this)
         decoder = VideoDecoder { conn.requestIdr() }
         input = InputSender(conn, mouseCursor::updatePosition)
@@ -105,7 +105,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         goImmersive()
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealMetrics(dm)
-        @Suppress("DEPRECATION") val hz = windowManager.defaultDisplay.refreshRate.toInt()
+        @Suppress("DEPRECATION") val hz = windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
         conn.start(dm.widthPixels, dm.heightPixels, hz)
         ui.post(statsTick)
     }

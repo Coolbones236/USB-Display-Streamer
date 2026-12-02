@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <sstream>
+#include <utility>
 
 static std::string trim(std::string s) {
   auto ws = [](unsigned char c) { return std::isspace(c); };
@@ -10,27 +12,106 @@ static std::string trim(std::string s) {
   return s;
 }
 
-bool loadConfig(const std::string& path, Config& c) {
-  std::ifstream f(path);
-  if (!f) return false;
-  std::string line;
-  while (std::getline(f, line)) {
-    if (auto p = line.find(';'); p != std::string::npos) line.erase(p);
-    if (auto p = line.find('#'); p == 0) continue;
-    auto eq = line.find('=');
-    if (eq == std::string::npos) continue;
-    std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
-    try {
-      if (k == "width") c.width = std::stoi(v);
-      else if (k == "height") c.height = std::stoi(v);
-      else if (k == "fps") c.fps = std::stoi(v);
-      else if (k == "bitrate_kbps") c.bitrateKbps = std::stoi(v);
-      else if (k == "codec") c.hevc = (v == "hevc" || v == "h265");
-      else if (k == "monitor_match") c.monitorMatch = v;
-      else if (k == "apply_mode") c.applyMode = (v == "true" || v == "1");
-      else if (k == "port") c.port = std::stoi(v);
-      else if (k == "enabled") c.inputEnabled = (v == "true" || v == "1");
-    } catch (...) {}
+static bool parseInt(const std::string& value, int& result) {
+  try {
+    size_t consumed = 0;
+    result = std::stoi(value, &consumed);
+    return consumed == value.size();
+  } catch (...) {
+    return false;
   }
+}
+
+static bool parseBool(const std::string& value, bool& result) {
+  if (value == "true" || value == "1") { result = true; return true; }
+  if (value == "false" || value == "0") { result = false; return true; }
+  return false;
+}
+
+bool loadConfig(const std::string& path, Config& cfg, std::string& error) {
+  std::ifstream file(path);
+  if (!file) {
+    error = "cannot open config file '" + path + "'";
+    return false;
+  }
+
+  Config parsed = cfg;
+  std::string section, line;
+  size_t lineNumber = 0;
+  auto fail = [&](const std::string& key, const std::string& reason) {
+    std::ostringstream message;
+    message << "line " << lineNumber << " key '" << key << "': " << reason;
+    error = message.str();
+    return false;
+  };
+  while (std::getline(file, line)) {
+    ++lineNumber;
+    line = trim(line);
+    if (auto comment = line.find_first_of(";#"); comment != std::string::npos) line.erase(comment);
+    line = trim(line);
+    if (line.empty()) continue;
+    if (line.front() == '[') {
+      if (line.back() != ']') return fail(line, "malformed section header");
+      section = trim(line.substr(1, line.size() - 2));
+      if (section != "video" && section != "display" && section != "net" && section != "input")
+        return fail("[" + section + "]", "unknown section");
+      continue;
+    }
+
+    const auto eq = line.find('=');
+    if (eq == std::string::npos) return fail(line, "expected key=value");
+    const std::string key = trim(line.substr(0, eq));
+    const std::string value = trim(line.substr(eq + 1));
+    if (key.empty() || value.empty()) return fail(key.empty() ? line : key, "empty key or value");
+
+    int number = 0;
+    bool flag = false;
+    if (section == "video") {
+      if (key == "width" || key == "height" || key == "fps" || key == "bitrate_kbps") {
+        if (!parseInt(value, number)) return fail(key, "expected an integer");
+        if (key == "width" || key == "height") {
+          if (number < 64 || number > 8192) return fail(key, "must be in range 64..8192");
+          (key == "width" ? parsed.width : parsed.height) = number;
+        } else if (key == "fps") {
+          if (number < 1 || number > 240) return fail(key, "must be in range 1..240");
+          parsed.fps = number;
+        } else {
+          if (number < 100 || number > 200000) return fail(key, "must be in range 100..200000");
+          parsed.bitrateKbps = number;
+        }
+      } else if (key == "codec") {
+        if (value == "h264") parsed.hevc = false;
+        else if (value == "hevc" || value == "h265") parsed.hevc = true;
+        else return fail(key, "must be h264 or hevc");
+      } else return fail(key, "unknown key in [video]");
+    } else if (section == "display") {
+      if (key == "monitor_match") parsed.monitorMatch = value;
+      else if (key == "apply_mode") {
+        if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+        parsed.applyMode = flag;
+      } else return fail(key, "unknown key in [display]");
+    } else if (section == "net") {
+      if (key != "port") return fail(key, "unknown key in [net]");
+      if (!parseInt(value, number)) return fail(key, "expected an integer");
+      if (number < 1 || number > 65535) return fail(key, "must be in range 1..65535");
+      parsed.port = number;
+    } else if (section == "input") {
+      if (key != "enabled") return fail(key, "unknown key in [input]");
+      if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+      parsed.inputEnabled = flag;
+    } else {
+      return fail(key, "key must be inside a supported section");
+    }
+  }
+  if (!file.eof()) {
+    error = "error reading config file '" + path + "'";
+    return false;
+  }
+  if (parsed.monitorMatch.empty()) {
+    lineNumber = 0;
+    return fail("monitor_match", "must not be empty");
+  }
+  cfg = std::move(parsed);
+  error.clear();
   return true;
 }

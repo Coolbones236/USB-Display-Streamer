@@ -71,9 +71,9 @@ class Connection(private val port: Int, private val listener: Listener) {
                 val inp = BufferedInputStream(s.getInputStream(), 256 * 1024)
                 val o = BufferedOutputStream(s.getOutputStream())
                 out = o
-                // codec mask: bit0 H.264, bit1 HEVC. The PC decides; we advertise both.
                 Protocol.writeFrame(
-                    o, Protocol.HELLO, 0, nowUs(), Protocol.helloPayload(screenW, screenH, hz, 0b11)
+                    o, Protocol.HELLO, 0, nowUs(),
+                    Protocol.helloPayload(screenW, screenH, hz, Protocol.supportedCodecMask())
                 )
                 lastIdrRequestUs.set(0)
                 hasConnectedOnce = true
@@ -105,7 +105,9 @@ class Connection(private val port: Int, private val listener: Listener) {
             if (!Protocol.readFully(inp, buf, h.length)) return
             when (h.type) {
                 Protocol.CONFIG -> try {
-                    listener.onConfig(StreamConfig.parse(buf.copyOf(h.length)))
+                    val config = StreamConfig.parse(buf.copyOf(h.length))
+                    if (config.port != port) throw IOException("CONFIG port does not match connection")
+                    listener.onConfig(config)
                 } catch (e: IllegalArgumentException) {
                     throw IOException("invalid CONFIG packet", e)
                 }

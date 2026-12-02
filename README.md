@@ -41,9 +41,10 @@ usb-display/
    does not move it to the virtual monitor.
 2. Edit `config.ini`. Set `monitor_match` to part of the virtual monitor's device string.
    Run `usb-display.exe --list` to print monitors.
-3. Build the PC service: `cmake -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake && cmake --build build --config Release`.
-4. Build/install the Android app (`./gradlew installDebug`), then run `scripts\run.ps1`. It checks
-   ADB, creates the reverse tunnel, opens the installed tablet app, and starts the PC streamer.
+3. Build the PC service: `cmake -S pc -B pc/build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake && cmake --build pc/build --config Release`.
+4. Build/install the Android app (`gradle -p android installDebug`), then run `scripts\run.ps1`. It checks
+   ADB, creates the configured reverse tunnel, opens the installed tablet app with that port, and
+   starts the PC streamer using the selected device serial.
    Pass `-Serial <device-serial>` if multiple Android devices are connected. If needed, use
    `-Executable <path>` or `-Config <path>` to select the streamer build/config.
 5. Press a volume key on the tablet to toggle the stats overlay (fps, decode time, RTT, bitrate).
@@ -51,7 +52,7 @@ usb-display/
    status line once per second (fps, Mbps, encode ms, RTT, dropped frames).
 
 > The Android folder has no Gradle wrapper. Open `android/` in Android Studio (it generates one),
-> or run `gradle wrapper` once if you have Gradle installed.
+> or run `gradle -p android wrapper` once if you have Gradle installed.
 
 ## Definition of Done mapping
 

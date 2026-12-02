@@ -1,5 +1,7 @@
 package com.example.usbdisplay
 
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -41,6 +43,17 @@ object Protocol {
     const val TOOL_STYLUS = 1
     const val TOOL_ERASER = 2
     const val TOOL_MOUSE = 3
+
+    fun supportedCodecMask(): Int {
+        val decoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filterNot { it.isEncoder }
+            .flatMap { info -> info.supportedTypes.map { type -> type.lowercase() } }
+            .toSet()
+        var mask = 0
+        if (MediaFormat.MIMETYPE_VIDEO_AVC in decoders) mask = mask or 0x01
+        if (MediaFormat.MIMETYPE_VIDEO_HEVC in decoders) mask = mask or 0x02
+        return mask
+    }
 
     class Header(val type: Int, val flags: Int, val length: Int, val ptsUs: Long)
 
@@ -87,18 +100,22 @@ data class StreamConfig(
     val height: Int,
     val fps: Int,
     val bitrateKbps: Int,
+    val port: Int,
 ) {
     companion object {
         fun parse(p: ByteArray): StreamConfig {
-            require(p.size == 11) { "invalid CONFIG packet size" }
+            require(p.size == 13) { "invalid CONFIG packet size" }
             val b = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
             val codec = b.get().toInt()
             val w = b.short.toInt() and 0xFFFF
             val h = b.short.toInt() and 0xFFFF
             val f = b.short.toInt() and 0xFFFF
             val br = b.int
-            require(codec in 0..1 && w > 0 && h > 0 && f > 0 && br > 0) { "invalid CONFIG values" }
-            return StreamConfig(codec == 1, w, h, f, br)
+            val port = b.short.toInt() and 0xFFFF
+            require(codec in 0..1 && w > 0 && h > 0 && f > 0 && br > 0 && port in 1..65535) {
+                "invalid CONFIG values"
+            }
+            return StreamConfig(codec == 1, w, h, f, br, port)
         }
     }
 }

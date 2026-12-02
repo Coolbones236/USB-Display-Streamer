@@ -96,8 +96,7 @@ bool Encoder::encode(ID3D11Texture2D* src, uint64_t ptsUs,
   ctx_->CopySubresourceRegion(dst, slice, 0, 0, 0, src, 0, nullptr);
 
   frame_->pts = frameIndex_++;
-  frame_->pict_type = forceIdr_ ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-  forceIdr_ = false;
+  frame_->pict_type = forceIdr_.exchange(false) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 
   if (avcodec_send_frame(cc_, frame_) < 0) return false;
   for (;;) {

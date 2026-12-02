@@ -63,6 +63,9 @@ jobs:
       - name: Build Release
         working-directory: pc
         run: cmake --build build --config Release
+      - name: Run C++ tests
+        working-directory: pc
+        run: ctest --test-dir build -C Release --output-on-failure
       - name: Validate PowerShell launcher
         shell: pwsh
         run: |
