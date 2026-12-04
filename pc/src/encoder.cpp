@@ -55,8 +55,8 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
   }
   auto* fc = (AVHWFramesContext*)hwFrames_->data;
   fc->format = AV_PIX_FMT_D3D11;
-  // Desktop Duplication textures use DXGI_FORMAT_B8G8R8A8_UNORM.
-  fc->sw_format = AV_PIX_FMT_BGRA;
+  // The video processor writes NV12 surfaces for both H.264 and HEVC.
+  fc->sw_format = AV_PIX_FMT_NV12;
   fc->width = w;
   fc->height = h;
   fc->initial_pool_size = 4;
@@ -134,6 +134,7 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
   av_dict_set(&o, "rc", "cbr", 0);
   av_dict_set(&o, "zerolatency", "1", 0);
   av_dict_set(&o, "delay", "0", 0);
+  av_dict_set(&o, "rc-lookahead", "0", 0);
   av_dict_set(&o, "forced-idr", "1", 0);
   rc = avcodec_open2(cc_, codec, &o);
   av_dict_free(&o);
@@ -204,9 +205,14 @@ bool Encoder::encode(ID3D11Texture2D* src, uint64_t ptsUs,
   }
 
   frame_->pts = frameIndex_++;
-  frame_->pict_type = forceIdr_.exchange(false) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+  const bool forceIdr = forceIdr_.exchange(false);
+  frame_->pict_type = forceIdr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+  if (forceIdr) frame_->flags |= AV_FRAME_FLAG_KEY;
 
-  if (avcodec_send_frame(cc_, frame_) < 0) return false;
+  if (avcodec_send_frame(cc_, frame_) < 0) {
+    if (forceIdr) forceIdr_ = true;
+    return false;
+  }
   for (;;) {
     int rc = avcodec_receive_packet(cc_, pkt_);
     if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
