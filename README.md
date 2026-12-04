@@ -46,7 +46,8 @@ usb-display/
    ADB, creates the configured reverse tunnel, opens the installed tablet app with that port, and
    starts the PC streamer using the selected device serial.
    Pass `-Serial <device-serial>` if multiple Android devices are connected. If needed, use
-   `-Executable <path>` or `-Config <path>` to select the streamer build/config.
+   `-Executable <path>` or `-Config <path>` to select the streamer build/config. The reverse
+   tunnel is removed when the streamer exits; pass `-ForceStopApp` to also stop the tablet app.
 5. Press a volume key on the tablet to toggle the stats overlay (fps, decode time, RTT, bitrate).
    It is always shown while disconnected, with the reason. The PC console prints a matching
    status line once per second (fps, Mbps, encode ms, RTT, dropped frames).

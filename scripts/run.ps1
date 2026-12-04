@@ -1,8 +1,11 @@
 param(
   [string]$Executable = "",
   [string]$Config = "",
-  [string]$Serial = ""
+  [string]$Serial = "",
+  [switch]$ForceStopApp
 )
+
+. (Join-Path $PSScriptRoot "common.ps1")
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $Config) { $Config = Join-Path $repoRoot "config.ini" }
@@ -73,25 +76,33 @@ if ($Serial) {
 }
 Write-Host "ADB connected: $($device.Serial)"
 
-& $adbPath -s $device.Serial reverse "tcp:$port" "tcp:$port"
-if ($LASTEXITCODE -ne 0) { throw "Could not establish the ADB reverse tunnel on port $port." }
-
-$appPath = & $adbPath -s $device.Serial shell pm path com.example.usbdisplay
-if ($LASTEXITCODE -eq 0 -and $appPath) {
-  & $adbPath -s $device.Serial shell am force-stop com.example.usbdisplay
-  if ($LASTEXITCODE -ne 0) { throw "Could not stop the existing USB Display app." }
-  & $adbPath -s $device.Serial shell am start -n "com.example.usbdisplay/.MainActivity" --ei port $port
-  if ($LASTEXITCODE -ne 0) { throw "Could not launch the USB Display app on the tablet." }
-} else {
-  Write-Warning "USB Display app is not installed; install and open it on the tablet."
-}
-
-Write-Host "Starting streamer with config: $Config"
-Push-Location $repoRoot
+$reverseEstablished = $false
 try {
-  & $Executable --config $Config --serial $device.Serial
-  $streamerExitCode = $LASTEXITCODE
+  & $adbPath -s $device.Serial reverse "tcp:$port" "tcp:$port"
+  if ($LASTEXITCODE -ne 0) { throw "Could not establish the ADB reverse tunnel on port $port." }
+  $reverseEstablished = $true
+
+  $appPath = & $adbPath -s $device.Serial shell pm path com.example.usbdisplay
+  if ($LASTEXITCODE -eq 0 -and $appPath) {
+    & $adbPath -s $device.Serial shell am force-stop com.example.usbdisplay
+    if ($LASTEXITCODE -ne 0) { throw "Could not stop the existing USB Display app." }
+    & $adbPath -s $device.Serial shell am start -n "com.example.usbdisplay/.MainActivity" --ei port $port
+    if ($LASTEXITCODE -ne 0) { throw "Could not launch the USB Display app on the tablet." }
+  } else {
+    Write-Warning "USB Display app is not installed; install and open it on the tablet."
+  }
+
+  Write-Host "Starting streamer with config: $Config"
+  Push-Location $repoRoot
+  try {
+    & $Executable --config $Config --serial $device.Serial
+    $streamerExitCode = $LASTEXITCODE
+  } finally {
+    Pop-Location
+  }
 } finally {
-  Pop-Location
+  if ($reverseEstablished) {
+    Invoke-AdbSessionCleanup -AdbPath $adbPath -Serial $device.Serial -Port $port -ForceStopApp:$ForceStopApp
+  }
 }
 exit $streamerExitCode
