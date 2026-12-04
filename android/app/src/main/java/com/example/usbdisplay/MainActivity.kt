@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -25,6 +26,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
@@ -44,8 +46,8 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     private lateinit var connectionButton: Button
 
     @Volatile private var state = "Waiting for PC..."
-    @Volatile private var rttMs = 0.0
-    @Volatile private var bytesWindow = 0L
+    @Volatile private var rttMs = Double.NaN
+    private val bytesWindow = AtomicLong(0)
     @Volatile private var cfg: StreamConfig? = null
     private var statsVisible = false
     private var lastRendered = 0
@@ -74,12 +76,22 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         root.addView(mouseCursor, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         overlay = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0x99000000.toInt())
+            background = GradientDrawable().apply {
+                setColor(0xB3000000.toInt())
+                cornerRadius = 12f * resources.displayMetrics.density
+            }
             typeface = Typeface.MONOSPACE
-            textSize = 13f
-            setPadding(16, 8, 16, 8)
+            textSize = 12f
+            val padding = (10 * resources.displayMetrics.density).toInt()
+            setPadding(padding, padding / 2, padding, padding / 2)
+            isClickable = false
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
-        root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        val hudInset = (12 * resources.displayMetrics.density).toInt()
+        root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            setMargins(hudInset, hudInset, hudInset, hudInset)
+        })
         keyboardField = createKeyboardField()
         root.addView(keyboardField, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
         buildControls()
@@ -167,7 +179,10 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     override fun surfaceDestroyed(holder: SurfaceHolder) = decoder.setSurface(null)
 
     // --- Connection.Listener (network thread) ---
-    override fun onState(text: String) { state = text }
+    override fun onState(text: String) {
+        state = text
+        if (text == "Connected") rttMs = Double.NaN
+    }
 
     override fun onConfig(cfg: StreamConfig) {
         this.cfg = cfg
@@ -178,7 +193,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     }
 
     override fun onVideo(data: ByteArray, key: Boolean) {
-        bytesWindow += data.size
+        bytesWindow.addAndGet(data.size.toLong())
         decoder.feed(data, key)
     }
 
@@ -220,8 +235,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             val rendered = decoder.renderedFrames.get()
             val fps = (rendered - lastRendered) / secs
             lastRendered = rendered
-            val mbps = bytesWindow * 8 / secs / 1e6
-            bytesWindow = 0
+            val mbps = bytesWindow.getAndSet(0) * 8 / secs / 1e6
             val connected = state == "Connected"
             val nowNs = System.nanoTime()
             val lastFrame = decoder.lastOutputNs.takeIf { it != 0L } ?: decoderStartNs
@@ -232,13 +246,12 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             }
             overlay.visibility = if (statsVisible || !connected) View.VISIBLE else View.GONE
             overlay.text = buildString {
-                append(state)
                 if (connected) {
                     val c = cfg
-                    append("\n${c?.width}x${c?.height} @ ${c?.fps} Hz  ${if (c?.hevc == true) "HEVC" else "H.264"}")
-                    append("\n%.0f fps  %.1f Mbps".format(fps, mbps))
-                    append("\ndecode %.1f ms  RTT %.1f ms".format(decoder.decodeMs, rttMs))
-                }
+                    append("${c?.width ?: "--"}x${c?.height ?: "--"} ${if (c?.hevc == true) "HEVC" else "H.264"}")
+                    append("\n%.1f FPS  %.1f Mbps  RTT ".format(fps, mbps))
+                    append(if (rttMs.isFinite()) "%.1f ms".format(rttMs) else "--")
+                } else append(state)
             }
             modeButton.text = "Mode: ${input.mode.name.lowercase().replaceFirstChar { it.uppercase() }}"
             connectionButton.text = if (conn.isRunning) "Disconnect" else "Connect"
