@@ -7,6 +7,10 @@
 // Injects touch / pen events into Windows, mapped onto one monitor rectangle.
 class InputInjector {
  public:
+  InputInjector() = default;
+  InputInjector(const InputInjector&) = delete;
+  InputInjector& operator=(const InputInjector&) = delete;
+  ~InputInjector();
   bool init();
   void setTarget(const RECT& virtualRect) { target_ = virtualRect; }
   void handle(const proto::TouchEvent* ev, int count);
@@ -20,8 +24,8 @@ class InputInjector {
   void injectTouch(const proto::TouchEvent& e);
   void injectPen(const proto::TouchEvent& e);
   RECT target_{};
+  HSYNTHETICPOINTERDEVICE touch_ = nullptr;
   HSYNTHETICPOINTERDEVICE pen_ = nullptr;
-  bool touchOk_ = false;
   bool mouseLeftDown_ = false, mouseRightDown_ = false;
   bool penInContact_ = false;
   POINTER_TYPE_INFO lastPen_{};

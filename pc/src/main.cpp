@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
   std::atomic<int> streamWidth{cfg.width}, streamHeight{cfg.height};
   std::atomic<bool> streamReady{false};
   InputInjector input;
-  if (cfg.inputEnabled && !input.init()) std::printf("[input] touch injection unavailable\n");
+  if (cfg.inputEnabled && !input.init()) std::printf("[input] touch/pen injection unavailable\n");
 
   server.makeConfig = [&] {
     if (!streamReady.load()) return std::vector<uint8_t>{};
@@ -87,10 +87,7 @@ int main(int argc, char** argv) {
   std::string activeSerial;
   auto lastStatus = Clock::now(), lastAdbPoll = Clock::now() - std::chrono::seconds(10);
   uint64_t lastSent = 0, lastBytes = 0;
-  uint64_t lastFrameUs = 0;
-  const uint64_t minGapUs = (uint64_t)(1'000'000.0 / cfg.fps * 0.85);
   auto encodeFrame = [&](ID3D11Texture2D* tex, uint64_t timestamp) {
-    lastFrameUs = timestamp;
     bool ok = encoder.encode(tex, timestamp, [&](EncodedPacket&& p) {
       server.sendVideo(p.data.data(), p.data.size(), p.key, p.ptsUs);
     });
@@ -157,7 +154,7 @@ int main(int argc, char** argv) {
       }
       if (r == 1) {
         uint64_t t = nowUs();
-        if (t - lastFrameUs >= minGapUs || encoder.keyframePending()) encodeFrame(tex, t);
+        encodeFrame(tex, t);
         tex->Release();
         cap.releaseFrame();
       } else if (encoder.keyframePending() && cap.lastFrame()) {

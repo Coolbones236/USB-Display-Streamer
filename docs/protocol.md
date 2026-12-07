@@ -53,7 +53,8 @@ The first 16 bytes retain the legacy layout. The extension adds:
 
 `buttons` bit 0 is the stylus barrel button; for `TOOL_MOUSE`, bit 0 means left and bit 1 means
 right mouse button. The PC maps (x, y) to the virtual monitor rectangle. Finger and pen events
-retain touch/pen injection behavior. Mouse events move/click the Windows pointer. `SCROLL` carries
+are injected as native `PT_TOUCH`/`PT_PEN` pointers, including normalized pressure and pen tilt.
+Mouse events move/click the Windows pointer. `SCROLL` carries
 signed wheel notches and the normalized cursor position to scroll under (positive y scrolls up;
 positive x scrolls right). A `KEY` down event must be
 paired with an up event; Unicode codes are UTF-16 code units.

@@ -3,10 +3,18 @@
 #include <map>
 #include <vector>
 
+static constexpr UINT32 kMaxTouchPointers = 10;
+
+InputInjector::~InputInjector() {
+  releaseAll();
+  if (touch_) DestroySyntheticPointerDevice(touch_);
+  if (pen_) DestroySyntheticPointerDevice(pen_);
+}
+
 bool InputInjector::init() {
-  touchOk_ = InitializeTouchInjection(10, TOUCH_FEEDBACK_NONE) != FALSE;
+  touch_ = CreateSyntheticPointerDevice(PT_TOUCH, kMaxTouchPointers, POINTER_FEEDBACK_NONE);
   pen_ = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE);  // Win10 1809+
-  return touchOk_;
+  return touch_ != nullptr || pen_ != nullptr;
 }
 
 POINT InputInjector::map(float nx, float ny) const {
@@ -117,9 +125,18 @@ void InputInjector::releaseAll() {
     for (auto& [id, info] : activeTouches_) {
       info.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
     }
-    std::vector<POINTER_TOUCH_INFO> all;
-    for (const auto& [id, info] : activeTouches_) all.push_back(info);
-    InjectTouchInput((UINT32)all.size(), all.data());
+    std::vector<POINTER_TYPE_INFO> all;
+    all.reserve(activeTouches_.size());
+    for (const auto& [id, touch] : activeTouches_) {
+      POINTER_TYPE_INFO pointer{};
+      pointer.type = PT_TOUCH;
+      pointer.touchInfo = touch;
+      all.push_back(pointer);
+    }
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
+      return a.touchInfo.pointerInfo.pointerId < b.touchInfo.pointerInfo.pointerId;
+    });
+    if (touch_) InjectSyntheticPointerInput(touch_, all.data(), (UINT32)all.size());
     activeTouches_.clear();
   }
   if (pen_ && penInContact_) {
@@ -130,18 +147,36 @@ void InputInjector::releaseAll() {
 }
 
 void InputInjector::injectTouch(const proto::TouchEvent& e) {
-  if (!touchOk_) return;
-  // Windows needs the full set of active contacts in each call; track them.
+  if (!touch_) return;
+
+  auto active = activeTouches_.find(e.id);
+  UINT32 pointerId = 0;
+  if (e.action == proto::DOWN) {
+    if (active != activeTouches_.end()) {
+      pointerId = active->second.pointerInfo.pointerId;
+    } else {
+      for (pointerId = 1; pointerId <= kMaxTouchPointers; ++pointerId) {
+        bool used = false;
+        for (const auto& [id, touch] : activeTouches_)
+          used |= touch.pointerInfo.pointerId == pointerId;
+        if (!used) break;
+      }
+      if (pointerId > kMaxTouchPointers) return;
+    }
+  } else {
+    if (active == activeTouches_.end()) return;
+    pointerId = active->second.pointerInfo.pointerId;
+  }
 
   POINT p = map(e.x, e.y);
   POINTER_TOUCH_INFO info{};
   info.pointerInfo.pointerType = PT_TOUCH;
-  info.pointerInfo.pointerId = e.id;
+  info.pointerInfo.pointerId = pointerId;
   info.pointerInfo.ptPixelLocation = p;
   info.touchFlags = TOUCH_FLAG_NONE;
   info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
   info.orientation = 90;
-  info.pressure = 32000;
+  info.pressure = (UINT32)(std::clamp(e.pressure, 0.f, 1.f) * 1024);
   info.rcContact = {p.x - 2, p.y - 2, p.x + 2, p.y + 2};
 
   switch (e.action) {
@@ -150,20 +185,29 @@ void InputInjector::injectTouch(const proto::TouchEvent& e) {
       activeTouches_[e.id] = info;
       break;
     case proto::MOVE:
-      if (!activeTouches_.count(e.id)) return;
       info.pointerInfo.pointerFlags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
       activeTouches_[e.id] = info;
       break;
     default:  // UP / CANCEL
-      if (!activeTouches_.count(e.id)) return;
       info.pointerInfo.pointerFlags = POINTER_FLAG_UP;
       if (e.action == proto::CANCEL) info.pointerInfo.pointerFlags |= POINTER_FLAG_CANCELED;
       activeTouches_[e.id] = info;
       break;
   }
-  std::vector<POINTER_TOUCH_INFO> all;
-  for (auto& [id, i] : activeTouches_) all.push_back(i);
-  InjectTouchInput((UINT32)all.size(), all.data());
+  std::vector<POINTER_TYPE_INFO> all;
+  all.reserve(activeTouches_.size());
+  for (auto& [id, touch] : activeTouches_) {
+    if (id != e.id)
+      touch.pointerInfo.pointerFlags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    POINTER_TYPE_INFO pointer{};
+    pointer.type = PT_TOUCH;
+    pointer.touchInfo = touch;
+    all.push_back(pointer);
+  }
+  std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
+    return a.touchInfo.pointerInfo.pointerId < b.touchInfo.pointerInfo.pointerId;
+  });
+  InjectSyntheticPointerInput(touch_, all.data(), (UINT32)all.size());
   if (e.action == proto::UP || e.action == proto::CANCEL) activeTouches_.erase(e.id);
 }
 
@@ -174,7 +218,7 @@ void InputInjector::injectPen(const proto::TouchEvent& e) {
   ti.type = PT_PEN;
   auto& pi = ti.penInfo;
   pi.pointerInfo.pointerType = PT_PEN;
-  pi.pointerInfo.pointerId = 0;
+  pi.pointerInfo.pointerId = 1;
   pi.pointerInfo.ptPixelLocation = p;
   pi.penMask = PEN_MASK_PRESSURE;
   pi.pressure = (UINT32)(std::clamp(e.pressure, 0.f, 1.f) * 1024);
