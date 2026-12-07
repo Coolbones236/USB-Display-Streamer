@@ -59,7 +59,9 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
   fc->sw_format = AV_PIX_FMT_NV12;
   fc->width = w;
   fc->height = h;
-  fc->initial_pool_size = 4;
+  // Use individual textures: some D3D11 drivers reject render-target arrays
+  // larger than two slices, while FFmpeg's dynamic pool reuses single textures.
+  fc->initial_pool_size = 0;
   auto* hwctx = (AVD3D11VAFramesContext*)fc->hwctx;
   hwctx->BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
   int rc = av_hwframe_ctx_init(hwFrames_);
@@ -158,9 +160,8 @@ bool Encoder::encode(ID3D11Texture2D* src, uint64_t ptsUs,
   av_frame_unref(frame_);
   if (av_hwframe_get_buffer(hwFrames_, frame_, 0) < 0) return false;
 
-  // frame_->data[0] = ID3D11Texture2D (array), frame_->data[1] = array slice index.
+  // FFmpeg stores the D3D11 texture in data[0]; the dynamic pool uses single textures.
   auto* dst = (ID3D11Texture2D*)frame_->data[0];
-  UINT slice = (UINT)(intptr_t)frame_->data[1];
   D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
   inputDesc.FourCC = 0;
   inputDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -176,10 +177,8 @@ bool Encoder::encode(ID3D11Texture2D* src, uint64_t ptsUs,
   }
 
   D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
-  outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
-  outputDesc.Texture2DArray.MipSlice = 0;
-  outputDesc.Texture2DArray.FirstArraySlice = slice;
-  outputDesc.Texture2DArray.ArraySize = 1;
+  outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+  outputDesc.Texture2D.MipSlice = 0;
   Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outputView;
   hr = videoDevice_->CreateVideoProcessorOutputView(
       dst, processorEnumerator_.Get(), &outputDesc, &outputView);
