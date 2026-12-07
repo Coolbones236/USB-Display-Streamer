@@ -69,16 +69,23 @@ jobs:
       - name: Validate PowerShell launcher
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path scripts/run.ps1),
-            [ref]$tokens,
-            [ref]$errors
-          ) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_ }
-            exit 1
+          foreach ($script in @(
+            "scripts/common.ps1",
+            "scripts/adb_check.ps1",
+            "scripts/run.ps1",
+            "scripts/install-and-run.ps1"
+          )) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script),
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
           }
       - name: Package
         shell: pwsh
@@ -87,7 +94,12 @@ jobs:
           New-Item -ItemType Directory -Force dist/scripts | Out-Null
           Copy-Item pc/build/Release/* dist/ -Recurse
           Copy-Item config.ini dist/
-          Copy-Item scripts/*.ps1 dist/scripts/
+          Copy-Item README.md dist/
+          Copy-Item launch.bat dist/
+          Copy-Item scripts/install-and-run.ps1 dist/scripts/
+          Copy-Item scripts/run.ps1 dist/scripts/
+          Copy-Item scripts/adb_check.ps1 dist/scripts/
+          Copy-Item scripts/common.ps1 dist/scripts/
           if (-not (Test-Path dist/usb-display.exe)) {
             throw "Expected pc/build/Release/usb-display.exe was not packaged."
           }

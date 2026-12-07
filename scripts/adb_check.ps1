@@ -1,22 +1,16 @@
-param([int]$Port = 27183)
+param(
+  [int]$Port = 27183,
+  [string]$Serial = "",
+  [string]$AdbPath = ""
+)
 
-$adb = Get-Command adb -ErrorAction SilentlyContinue
-if (-not $adb) { Write-Error "adb not found on PATH. Install Android platform-tools."; exit 1 }
+. (Join-Path $PSScriptRoot "common.ps1")
 
-adb start-server | Out-Null
-$lines = adb devices | Select-Object -Skip 1 | Where-Object { $_.Trim() }
-if (-not $lines) { Write-Error "No device. Plug in the tablet and enable USB debugging."; exit 2 }
+if ($Port -lt 1 -or $Port -gt 65535) { throw "Port must be in range 1..65535." }
+if (-not $AdbPath) { $AdbPath = Resolve-AdbPath }
+$device = Get-AdbDevice -AdbPath $AdbPath -Serial $Serial
 
-foreach ($l in $lines) {
-  $parts = $l -split "\s+"
-  switch ($parts[1]) {
-    "device"       { Write-Host "OK: $($parts[0]) is connected." }
-    "unauthorized" { Write-Error "$($parts[0]) is unauthorized. Accept the prompt on the tablet."; exit 3 }
-    "offline"      { Write-Error "$($parts[0]) is offline. Re-plug the cable or run 'adb kill-server'."; exit 4 }
-    default        { Write-Warning "$($parts[0]): state '$($parts[1])'" }
-  }
-}
-
-adb reverse "tcp:$Port" "tcp:$Port"
+& $AdbPath -s $device.Serial reverse "tcp:$Port" "tcp:$Port"
+if ($LASTEXITCODE -ne 0) { throw "Could not establish the ADB reverse tunnel on port $Port." }
 Write-Host "Reverse tunnel set: tablet 127.0.0.1:$Port -> PC 127.0.0.1:$Port"
-adb reverse --list
+Write-Host "ADB connected: $($device.Serial)"

@@ -14,6 +14,8 @@ usb-display/
   config.ini              PC-side settings (resolution, fps, bitrate, monitor match, ...)
   scripts/adb_check.ps1   verifies adb + device + reverse tunnel
   scripts/run.ps1         checks adb, opens the tablet app, and runs the PC streamer
+  scripts/install-and-run.ps1  installs an optional APK and starts the tablet app and streamer
+  launch.bat              double-clickable Windows quick start
   pc/                     Windows C++ streamer (CMake, FFmpeg, D3D11/DXGI)
   android/                Kotlin viewer (MediaCodec, SurfaceView)
 ```
@@ -41,13 +43,20 @@ usb-display/
    does not move it to the virtual monitor.
 2. Edit `config.ini`. Set `monitor_match` to part of the virtual monitor's device string.
    Run `usb-display.exe --list` to print monitors.
-3. Build the PC service: `cmake -S pc -B pc/build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake && cmake --build pc/build --config Release`.
-4. Build/install the Android app (`gradle -p android installDebug`), then run `scripts\run.ps1`. It checks
-   ADB, creates the configured reverse tunnel, opens the installed tablet app with that port, and
-   starts the PC streamer using the selected device serial.
-   Pass `-Serial <device-serial>` if multiple Android devices are connected. If needed, use
-   `-Executable <path>` or `-Config <path>` to select the streamer build/config. The reverse
-   tunnel is removed when the streamer exits; pass `-ForceStopApp` to also stop the tablet app.
+3. For a packaged Windows release, double-click `launch.bat`. It checks the virtual monitor and
+   Android device, opens the tablet app, and starts the streamer. Put `app-debug.apk` beside
+   `launch.bat` to have it installed automatically, or run
+   `.\scripts\install-and-run.ps1 -ApkPath <path-to-app-debug.apk>`. Use
+   `-Serial <device-serial>` if multiple Android devices are connected, `-Port <port>` to override
+   the configured port, or `-SkipApkInstall` to skip automatic APK installation. The reverse
+   tunnel is removed when the streamer exits.
+4. When building from source instead, build the PC service:
+   `cmake -S pc -B pc/build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake && cmake --build pc/build --config Release`,
+   then build/install the Android app (`gradle -p android installDebug`) and run `scripts\run.ps1`.
+   It opens the installed tablet app with the configured port and starts the PC streamer; pass
+   `-Serial <device-serial>` if multiple Android devices are connected. Use `-Executable <path>` or
+   `-Config <path>` to select the streamer build/config. Pass `-ForceStopApp` to also stop the
+   tablet app when the streamer exits.
 5. Press a volume key on the tablet to toggle the stats overlay (fps, decode time, RTT, bitrate).
    It is always shown while disconnected, with the reason. The PC console prints a matching
    status line once per second (fps, Mbps, encode ms, RTT, dropped frames).

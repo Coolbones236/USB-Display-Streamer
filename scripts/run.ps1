@@ -24,56 +24,13 @@ if (-not (Test-Path -LiteralPath $Executable)) {
 }
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 
-$port = 27183
-$inNetSection = $false
-foreach ($line in Get-Content -LiteralPath $Config) {
-  $trimmed = $line.Trim()
-  if ($trimmed -match '^\[net\]\s*(?:[;#].*)?$') { $inNetSection = $true; continue }
-  if ($trimmed -match '^\[') { $inNetSection = $false }
-  if ($inNetSection -and $trimmed -match '^port\s*=') {
-    $portText = ($trimmed -split '=', 2)[1] -replace '[;#].*$', ''
-    $parsedPort = 0
-    if (-not [int]::TryParse($portText.Trim(), [ref]$parsedPort)) {
-      throw "Config [net] port must be an integer."
-    }
-    $port = $parsedPort
-    break
-  }
-}
+$portText = Get-IniValue -Path $Config -Section "net" -Key "port" -Default "27183"
+$port = 0
+if (-not [int]::TryParse($portText, [ref]$port)) { throw "Config [net] port must be an integer." }
 if ($port -lt 1 -or $port -gt 65535) { throw "Config [net] port must be in range 1..65535." }
 
-$adb = Get-Command adb -ErrorAction SilentlyContinue
-if (-not $adb) { throw "adb not found on PATH. Install Android platform-tools." }
-$adbPath = $adb.Source
-
-& $adbPath start-server | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Could not start the ADB server." }
-$deviceOutput = & $adbPath devices
-if ($LASTEXITCODE -ne 0) { throw "Could not query ADB devices." }
-$devices = @(
-  foreach ($line in ($deviceOutput | Select-Object -Skip 1)) {
-    if ($line -match '^\s*(\S+)\s+(\S+)\s*$') {
-      [PSCustomObject]@{ Serial = $Matches[1]; State = $Matches[2] }
-    }
-  }
-)
-
-if ($Serial) {
-  $device = $devices | Where-Object Serial -eq $Serial | Select-Object -First 1
-  if (-not $device) { throw "ADB device '$Serial' was not found." }
-  if ($device.State -ne "device") { throw "ADB device '$Serial' is $($device.State). Unlock the tablet and authorize USB debugging." }
-} else {
-  $connected = @($devices | Where-Object State -eq "device")
-  if ($connected.Count -eq 0) {
-    $states = ($devices | ForEach-Object { "$($_.Serial): $($_.State)" }) -join ", "
-    if ($states) { throw "No authorized ADB device. Check the tablet prompt/status: $states" }
-    throw "No ADB device found. Plug in the tablet and enable USB debugging."
-  }
-  if ($connected.Count -gt 1) {
-    throw "Multiple ADB devices found. Rerun with -Serial <device-serial>."
-  }
-  $device = $connected[0]
-}
+$adbPath = Resolve-AdbPath
+$device = Get-AdbDevice -AdbPath $adbPath -Serial $Serial
 Write-Host "ADB connected: $($device.Serial)"
 
 $reverseEstablished = $false
