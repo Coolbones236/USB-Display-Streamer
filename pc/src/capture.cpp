@@ -54,6 +54,7 @@ bool Capture::init(const std::wstring& gdiName) {
 
 int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
   if (!dup_) return -1;
+  *tex = nullptr;
   releaseFrame();
   DXGI_OUTDUPL_FRAME_INFO info{};
   ComPtr<IDXGIResource> res;
@@ -61,10 +62,6 @@ int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
   if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
   if (FAILED(hr)) return -1;  // ACCESS_LOST (mode change, UAC, lock screen) -> caller re-inits
   frameHeld_ = true;
-  if (info.LastPresentTime.QuadPart == 0 && info.TotalMetadataBufferSize == 0) {
-    releaseFrame();  // mouse-only update; nothing to encode
-    return 0;
-  }
   ComPtr<ID3D11Texture2D> t;
   if (FAILED(res.As(&t))) { releaseFrame(); return -1; }
   D3D11_TEXTURE2D_DESC desc{};
@@ -73,13 +70,18 @@ int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
   desc.MiscFlags = 0;
   desc.Usage = D3D11_USAGE_DEFAULT;
   desc.CPUAccessFlags = 0;
+  const bool needsBaseline = !lastFrame_ || [&] {
+    D3D11_TEXTURE2D_DESC cachedDesc{};
+    lastFrame_->GetDesc(&cachedDesc);
+    return cachedDesc.Width != desc.Width || cachedDesc.Height != desc.Height ||
+        cachedDesc.Format != desc.Format;
+  }();
+  if (info.TotalMetadataBufferSize == 0 && !needsBaseline) {
+    releaseFrame();  // No dirty/move rects: cursor-only or otherwise unchanged.
+    return 0;
+  }
   ComPtr<ID3D11Texture2D> cached;
-  if (!lastFrame_ || [&] {
-        D3D11_TEXTURE2D_DESC cachedDesc{};
-        lastFrame_->GetDesc(&cachedDesc);
-        return cachedDesc.Width != desc.Width || cachedDesc.Height != desc.Height ||
-            cachedDesc.Format != desc.Format;
-      }()) {
+  if (needsBaseline) {
     if (FAILED(dev_->CreateTexture2D(&desc, nullptr, &cached))) {
       releaseFrame();
       return -1;

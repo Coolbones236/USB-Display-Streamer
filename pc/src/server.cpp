@@ -14,7 +14,8 @@ static uint64_t nowUs() {
 }
 
 static bool validTouch(const proto::TouchEvent& e) {
-  return std::isfinite(e.x) && std::isfinite(e.y) && std::isfinite(e.pressure) &&
+  return e.action <= proto::HOVER && e.tool <= proto::MOUSE &&
+      std::isfinite(e.x) && std::isfinite(e.y) && std::isfinite(e.pressure) &&
       std::isfinite(e.tilt_x) && std::isfinite(e.tilt_y) &&
       e.x >= 0.f && e.x <= 1.f && e.y >= 0.f && e.y <= 1.f &&
       e.pressure >= 0.f && e.pressure <= 1.f &&
