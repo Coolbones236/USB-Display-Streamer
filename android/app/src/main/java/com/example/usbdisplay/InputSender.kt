@@ -18,6 +18,7 @@ class InputSender(
     private val onPointerMove: (Float, Float) -> Unit,
 ) {
     var mode = InputMode.TOUCH
+    @Volatile var forwardingEnabled = true
     private val ui = Handler(Looper.getMainLooper())
     private var cursorX = 0.5f
     private var cursorY = 0.5f
@@ -30,7 +31,8 @@ class InputSender(
     private var directScroll = false
 
     fun onTouch(v: View, e: MotionEvent): Boolean =
-        if (mode == InputMode.TRACKPAD) trackpad(v, e) else direct(v, e)
+        if (!forwardingEnabled) true
+        else if (mode == InputMode.TRACKPAD) trackpad(v, e) else direct(v, e)
 
     private fun direct(v: View, e: MotionEvent): Boolean {
         val w = v.width.toFloat().coerceAtLeast(1f)
@@ -184,6 +186,7 @@ class InputSender(
     }
 
     fun onHover(v: View, e: MotionEvent): Boolean {
+        if (!forwardingEnabled) return true
         if (e.actionMasked != MotionEvent.ACTION_HOVER_MOVE &&
             e.actionMasked != MotionEvent.ACTION_BUTTON_PRESS &&
             e.actionMasked != MotionEvent.ACTION_BUTTON_RELEASE) return false

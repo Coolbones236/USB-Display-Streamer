@@ -93,6 +93,7 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
     }
 
     /** Called on the network thread for every VIDEO message. */
+    @Synchronized
     fun feed(data: ByteArray, key: Boolean) {
         val mc = codec ?: return
         if (!hasAnnexBStartCode(data)) {

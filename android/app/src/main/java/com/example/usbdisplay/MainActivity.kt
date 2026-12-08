@@ -11,6 +11,7 @@ import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -26,6 +27,9 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
@@ -44,6 +48,10 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     private lateinit var pill: Button
     private lateinit var modeButton: Button
     private lateinit var connectionButton: Button
+    private lateinit var hudExpanded: LinearLayout
+    private lateinit var hudCollapsed: Button
+    private lateinit var hudStatus: TextView
+    private lateinit var inputForwardingButton: Button
 
     @Volatile private var state = "Waiting for PC..."
     @Volatile private var rttMs = Double.NaN
@@ -57,7 +65,15 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     private var keyboardVisible = false
     private var surfaceWidth = 0
     private var surfaceHeight = 0
+    @Volatile private var activityResumed = false
     private val heldModifiers = mutableSetOf<Int>()
+    private val decoderWorker: ExecutorService = Executors.newSingleThreadExecutor {
+        Thread(it, "usb-display-decoder-control").apply { isDaemon = true }
+    }
+    private val connectionWorker: ExecutorService = Executors.newSingleThreadExecutor {
+        Thread(it, "usb-display-connection-control").apply { isDaemon = true }
+    }
+    private val hudAutoCollapse = Runnable { setHudExpanded(false) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,7 +105,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             isFocusableInTouchMode = false
         }
         val hudInset = (12 * resources.displayMetrics.density).toInt()
-        root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+        root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
             setMargins(hudInset, hudInset, hudInset, hudInset)
         })
         keyboardField = createKeyboardField()
@@ -110,26 +126,55 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         surfaceView.holder.addCallback(this)
         surfaceView.setOnTouchListener { v, e -> input.onTouch(v, e) }
         surfaceView.setOnHoverListener { v, e -> input.onHover(v, e) }
+        buildHud()
     }
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         goImmersive()
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealMetrics(dm)
         @Suppress("DEPRECATION") val hz = windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
-        conn.start(dm.widthPixels, dm.heightPixels, hz)
+        submitConnection {
+            if (activityResumed) conn.start(dm.widthPixels, dm.heightPixels, hz)
+        }
+        val surface = surfaceView.holder.surface
+        submitDecoder {
+            if (activityResumed && surface.isValid) {
+                decoder.setSurface(surface)
+                decoderStartNs = System.nanoTime()
+            }
+        }
+        resetHudAutoCollapse()
         ui.post(statsTick)
     }
 
     override fun onPause() {
+        activityResumed = false
         super.onPause()
         ui.removeCallbacks(statsTick)
+        ui.removeCallbacks(hudAutoCollapse)
         releaseModifiers()
-        conn.stop()
-        decoder.release()
+        submitConnection { conn.stop() }
+        submitDecoder { decoder.setSurface(null) }
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(keyboardField.windowToken, 0)
         keyboardVisible = false
+    }
+
+    override fun onDestroy() {
+        ui.removeCallbacks(hudAutoCollapse)
+        submitDecoder { decoder.release() }
+        decoderWorker.shutdown()
+        connectionWorker.shutdown()
+        super.onDestroy()
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && ::hudExpanded.isInitialized) {
+            noteHudActivity()
+        }
+        return super.dispatchTouchEvent(event)
     }
 
     // Volume keys toggle the diagnostics overlay (a touch gesture would be forwarded to Windows).
@@ -163,20 +208,32 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
     // --- SurfaceHolder.Callback ---
     override fun surfaceCreated(holder: SurfaceHolder) {
-        decoder.setSurface(holder.surface)
-        decoderStartNs = System.nanoTime()
-        conn.requestIdr(force = true)
+        val surface = holder.surface
+        submitDecoder {
+            if (activityResumed) {
+                decoder.setSurface(surface)
+                decoderStartNs = System.nanoTime()
+                conn.requestIdr(force = true)
+            }
+        }
     }
     override fun surfaceChanged(holder: SurfaceHolder, f: Int, w: Int, h: Int) {
         if (w != surfaceWidth || h != surfaceHeight) {
             surfaceWidth = w
             surfaceHeight = h
-            decoder.setSurface(holder.surface)
-            decoderStartNs = System.nanoTime()
-            conn.requestIdr(force = true)
+            val surface = holder.surface
+            submitDecoder {
+                if (activityResumed) {
+                    decoder.setSurface(surface)
+                    decoderStartNs = System.nanoTime()
+                    conn.requestIdr(force = true)
+                }
+            }
         }
     }
-    override fun surfaceDestroyed(holder: SurfaceHolder) = decoder.setSurface(null)
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        submitDecoder { decoder.setSurface(null) }
+    }
 
     // --- Connection.Listener (network thread) ---
     override fun onState(text: String) {
@@ -186,10 +243,14 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
     override fun onConfig(cfg: StreamConfig) {
         this.cfg = cfg
-        decoderStartNs = System.nanoTime()
         lastStallRequest = 0L
         ui.post { fitSurface(cfg) }
-        decoder.configure(cfg)
+        submitDecoder {
+            if (activityResumed) {
+                decoderStartNs = System.nanoTime()
+                decoder.configure(cfg)
+            }
+        }
     }
 
     override fun onVideo(data: ByteArray, key: Boolean) {
@@ -255,7 +316,8 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             }
             modeButton.text = "Mode: ${input.mode.name.lowercase().replaceFirstChar { it.uppercase() }}"
             connectionButton.text = if (conn.isRunning) "Disconnect" else "Connect"
-            ui.postDelayed(this, 500)
+            updateHud(fps)
+            ui.postDelayed(this, 250)
         }
     }
 
@@ -290,13 +352,18 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         connectionButton = button("Connect") {
             if (conn.isRunning) {
                 releaseModifiers()
-                conn.stop()
                 state = "Disconnected"
                 overlay.visibility = View.VISIBLE
                 connectionButton.text = "Connect"
+                submitConnection { conn.stop() }
             } else {
                 state = "Connecting..."
-                conn.start(displayWidth(), displayHeight(), displayRefreshRate())
+                val width = displayWidth()
+                val height = displayHeight()
+                val hz = displayRefreshRate()
+                submitConnection {
+                    if (activityResumed) conn.start(width, height, hz)
+                }
             }
         }
         controls.addView(connectionButton)
@@ -340,6 +407,132 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 }
                 else -> true
             }
+        }
+    }
+
+    private fun buildHud() {
+        val padding = (8 * resources.displayMetrics.density).toInt()
+        val pillBackground = GradientDrawable().apply {
+            setColor(0xD91B1E24.toInt())
+            cornerRadius = 24 * resources.displayMetrics.density
+        }
+        hudExpanded = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBackground
+            setPadding(padding, 0, padding / 2, 0)
+        }
+        hudStatus = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            maxLines = 1
+            minWidth = (150 * resources.displayMetrics.density).toInt()
+            setPadding(padding, padding, padding, padding)
+        }
+        hudExpanded.addView(hudStatus)
+        inputForwardingButton = hudButton("Touch/stylus: ON") {
+            input.forwardingEnabled = !input.forwardingEnabled
+            updateHud(0.0)
+        }
+        hudExpanded.addView(inputForwardingButton)
+        hudExpanded.addView(hudButton("Reconnect") { reconnect() })
+        hudExpanded.addView(hudButton("−") { setHudExpanded(false) })
+        root.addView(hudExpanded, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            val inset = (12 * resources.displayMetrics.density).toInt()
+            setMargins(inset, inset, inset, inset)
+        })
+        hudCollapsed = hudButton("●") { setHudExpanded(true) }.apply {
+            background = pillBackground
+            alpha = 0.65f
+        }
+        root.addView(hudCollapsed, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            val inset = (12 * resources.displayMetrics.density).toInt()
+            setMargins(inset, inset, inset, inset)
+        })
+        setHudExpanded(true)
+    }
+
+    private fun hudButton(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            textSize = 11f
+            minHeight = (40 * resources.displayMetrics.density).toInt()
+            setPadding(8, 2, 8, 2)
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                onClick()
+                noteHudActivity()
+            }
+        }
+
+    private fun setHudExpanded(expanded: Boolean) {
+        if (!::hudExpanded.isInitialized) return
+        hudExpanded.visibility = if (expanded) View.VISIBLE else View.GONE
+        hudCollapsed.visibility = if (expanded) View.GONE else View.VISIBLE
+        if (expanded) resetHudAutoCollapse() else ui.removeCallbacks(hudAutoCollapse)
+    }
+
+    private fun noteHudActivity() {
+        if (::hudExpanded.isInitialized && hudExpanded.visibility == View.VISIBLE) {
+            resetHudAutoCollapse()
+        }
+    }
+
+    private fun resetHudAutoCollapse() {
+        ui.removeCallbacks(hudAutoCollapse)
+        ui.postDelayed(hudAutoCollapse, 4_000)
+    }
+
+    private fun updateHud(fps: Double) {
+        if (!::hudStatus.isInitialized || !::inputForwardingButton.isInitialized) return
+        val connected = state == "Connected"
+        val config = cfg
+        hudStatus.text = when {
+            connected && config != null ->
+                "Streaming ${config.width}x${config.height} @ %.0f FPS".format(fps)
+            connected -> "Streaming"
+            !conn.isRunning || state == "Disconnected" -> "Disconnected"
+            else -> "Connecting"
+        }
+        inputForwardingButton.text = if (input.forwardingEnabled) {
+            "Touch/stylus: ON"
+        } else {
+            "Touch/stylus: OFF"
+        }
+        hudCollapsed.setTextColor(
+            when {
+                connected -> 0xFF3DD68C.toInt()
+                !conn.isRunning || state == "Disconnected" -> 0xFFFF5C6C.toInt()
+                else -> 0xFFF5B342.toInt()
+            }
+        )
+    }
+
+    private fun reconnect() {
+        state = "Connecting..."
+        updateHud(0.0)
+        val width = displayWidth()
+        val height = displayHeight()
+        val hz = displayRefreshRate()
+        submitConnection {
+            conn.stop()
+            if (activityResumed) conn.start(width, height, hz)
+        }
+    }
+
+    private fun submitDecoder(action: () -> Unit) {
+        try {
+            decoderWorker.execute(action)
+        } catch (_: RejectedExecutionException) {
+            // The activity is already shutting down.
+        }
+    }
+
+    private fun submitConnection(action: () -> Unit) {
+        try {
+            connectionWorker.execute(action)
+        } catch (_: RejectedExecutionException) {
+            // The activity is already shutting down.
         }
     }
 
