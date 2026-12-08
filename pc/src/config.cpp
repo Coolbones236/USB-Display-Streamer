@@ -85,7 +85,7 @@ bool loadConfig(const std::string& path, Config& cfg, std::string& error) {
         else return fail(key, "must be h264 or hevc");
       } else return fail(key, "unknown key in [video]");
     } else if (section == "display") {
-      if (key == "monitor_match") parsed.monitorMatch = value;
+      if (key == "monitor_match" || key == "display_name") parsed.monitorMatch = value;
       else if (key == "apply_mode") {
         if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
         parsed.applyMode = flag;

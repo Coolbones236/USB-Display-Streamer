@@ -4,14 +4,17 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <system_error>
 #include <thread>
 #include "adb.h"
 #include "capture.h"
 #include "config.h"
 #include "display_manager.h"
 #include "encoder.h"
+#include "gui_win32.h"
 #include "input.h"
 #include "server.h"
+#include "stream_control.h"
 
 using Clock = std::chrono::steady_clock;
 static std::atomic<bool> g_run{true};
@@ -45,6 +48,17 @@ int main(int argc, char** argv) {
     }
     std::printf("[cfg] %s not found, using defaults\n", cfgPath.c_str());
   }
+  StreamConfig streamConfig;
+  if (!readStreamConfig(cfgPath, streamConfig, configError) &&
+      configError.find("cannot open config file") != 0) {
+    std::fprintf(stderr, "[cfg] %s\n", configError.c_str());
+    return 1;
+  }
+  cfg.monitorMatch = streamConfig.displayName;
+  cfg.port = streamConfig.port;
+  cfg.fps = streamConfig.fps;
+  cfg.bitrateKbps = streamConfig.bitrateKbps;
+  cfg.hevc = streamConfig.codec == "hevc";
 
   SetConsoleCtrlHandler([](DWORD) -> BOOL { g_run = false; return TRUE; }, TRUE);
   // Per-monitor DPI awareness so monitor rects and injected coordinates are real pixels.
@@ -80,8 +94,23 @@ int main(int argc, char** argv) {
   server.onKey([&](uint8_t kind, uint16_t code, bool down) { if (cfg.inputEnabled) input.key(kind, code, down); });
   if (!server.start()) { std::fprintf(stderr, "Cannot listen on 127.0.0.1:%d\n", cfg.port); return 1; }
 
+  HostControlState controlState;
+  controlState.setStreaming(true);
+  std::atomic<int> guiResult{0};
+  std::thread guiThread;
+  try {
+    guiThread = std::thread([&] {
+      guiResult = gui_win32::run(cfgPath, streamConfig, controlState, g_run);
+    });
+  } catch (const std::system_error& e) {
+    std::fprintf(stderr, "Cannot start control window: %s\n", e.what());
+    server.stop();
+    return 1;
+  }
+
   Capture cap;
   bool capReady = false, encReady = false;
+  bool streamingActive = true;
   MonitorInfo mon;
   adb::State lastAdb = adb::State::NoAdb;
   std::string activeSerial;
@@ -101,6 +130,19 @@ int main(int argc, char** argv) {
 
   while (g_run) {
     auto now = Clock::now();
+    switch (controlState.consumeCommand()) {
+      case StreamCommand::Start:
+        streamingActive = true;
+        controlState.setStreaming(true);
+        break;
+      case StreamCommand::Stop:
+        streamingActive = false;
+        controlState.setStreaming(false);
+        controlState.setConnected(false);
+        break;
+      case StreamCommand::None:
+        break;
+    }
 
     // --- ADB supervision: (re)create the reverse tunnel whenever the device (re)appears ---
     if (now - lastAdbPoll > std::chrono::seconds(2)) {
@@ -111,6 +153,11 @@ int main(int argc, char** argv) {
         if (!adb::ensureReverse(cfg.port, activeSerial)) std::printf("[adb] reverse failed\n");
       }
       lastAdb = st;
+    }
+
+    if (!streamingActive) {
+      Sleep(50);
+      continue;
     }
 
     // --- Make sure the virtual monitor, capture and encoder exist ---
@@ -167,14 +214,21 @@ int main(int argc, char** argv) {
       auto secs = std::chrono::duration<double>(now - lastStatus).count();
       lastStatus = now;
       uint64_t sent = stats.framesSent, bytes = stats.bytesSent;
+      const double fps = (sent - lastSent) / secs;
+      const double bitrateKbps = (bytes - lastBytes) * 8 / secs / 1000.0;
+      controlState.setConnected(stats.connected);
+      controlState.updateTelemetry(fps, bitrateKbps);
       std::printf("[stat] %s | %dx%d | %.0f fps | %.1f Mbps | enc %.1f ms | rtt %.1f ms | dropped %llu\n",
                   stats.connected ? "CONNECTED" : "waiting", streamWidth.load(), streamHeight.load(),
-                  (sent - lastSent) / secs, (bytes - lastBytes) * 8 / secs / 1e6, stats.encodeMs.load(),
+                  fps, bitrateKbps / 1000.0, stats.encodeMs.load(),
                   stats.rttMs.load(), (unsigned long long)stats.framesDropped.load());
       lastSent = sent;
       lastBytes = bytes;
     }
   }
+  controlState.setStreaming(false);
+  controlState.setConnected(false);
   server.stop();
-  return 0;
+  if (guiThread.joinable()) guiThread.join();
+  return guiResult.load();
 }
