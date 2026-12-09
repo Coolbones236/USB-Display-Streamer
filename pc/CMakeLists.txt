@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(usb-display CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(FFMPEG REQUIRED)  # vcpkg: ffmpeg[nvcodec]
@@ -9,6 +9,8 @@ find_package(FFMPEG REQUIRED)  # vcpkg: ffmpeg[nvcodec]
 add_executable(usb-display
   src/main.cpp
   src/config.cpp
+  src/stream_control.cpp
+  src/gui_win32.cpp
   src/adb.cpp
   src/display_manager.cpp
   src/capture.cpp

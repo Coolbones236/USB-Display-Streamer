@@ -57,6 +57,9 @@ usb-display/
    `-Serial <device-serial>` if multiple Android devices are connected. Use `-Executable <path>` or
    `-Config <path>` to select the streamer build/config. Pass `-ForceStopApp` to also stop the
    tablet app when the streamer exits.
+   Starting `usb-display.exe` opens its native host control window. The stream starts as before;
+   use the window to stop/start streaming, save settings (which take effect after restart), check
+   ADB, or launch the Android viewer without starting a second streamer.
 5. Press a volume key on the tablet to toggle the stats overlay (fps, decode time, RTT, bitrate).
    It is always shown while disconnected, with the reason. The PC console prints a matching
    status line once per second (fps, Mbps, encode ms, RTT, dropped frames).

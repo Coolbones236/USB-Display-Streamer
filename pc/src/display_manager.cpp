@@ -36,7 +36,8 @@ bool find(const std::string& match, MonitorInfo& out) {
   std::wstring needle = lower(std::wstring(match.begin(), match.end()));
   for (auto& m : list()) {
     if (!m.attached) continue;
-    if (lower(m.deviceString).find(needle) != std::wstring::npos) { out = m; return true; }
+    if (lower(m.gdiName).find(needle) != std::wstring::npos ||
+        lower(m.deviceString).find(needle) != std::wstring::npos) { out = m; return true; }
   }
   return false;
 }
