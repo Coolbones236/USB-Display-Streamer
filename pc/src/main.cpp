@@ -48,7 +48,9 @@ int main(int argc, char** argv) {
     }
     std::printf("[cfg] %s not found, using defaults\n", cfgPath.c_str());
   }
-  StreamConfig streamConfig;
+  // Seed with the values above so a key missing from config.ini keeps its default.
+  StreamConfig streamConfig{cfg.monitorMatch, cfg.port, cfg.bitrateKbps, cfg.fps,
+                            cfg.hevc ? "hevc" : "h264"};
   if (!readStreamConfig(cfgPath, streamConfig, configError) &&
       configError.find("cannot open config file") != 0) {
     std::fprintf(stderr, "[cfg] %s\n", configError.c_str());
@@ -108,13 +110,27 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // `adb` can take seconds to answer, so it is supervised off the capture/encode thread.
+  std::thread adbThread([&] {
+    adb::State lastAdb = adb::State::NoAdb;
+    std::string activeSerial;
+    while (g_run) {
+      const auto st = adb::deviceState(requestedSerial, activeSerial);
+      if (st != lastAdb) std::printf("[adb] %s\n", adb::describe(st));
+      // (Re)create the reverse tunnel whenever the device (re)appears or nothing is connected.
+      if (st == adb::State::Ready && (lastAdb != adb::State::Ready || !stats.connected)) {
+        if (!adb::ensureReverse(cfg.port, activeSerial)) std::printf("[adb] reverse failed\n");
+      }
+      lastAdb = st;
+      for (int i = 0; i < 40 && g_run; ++i) Sleep(50);  // poll every ~2 s
+    }
+  });
+
   Capture cap;
   bool capReady = false, encReady = false;
   bool streamingActive = true;
   MonitorInfo mon;
-  adb::State lastAdb = adb::State::NoAdb;
-  std::string activeSerial;
-  auto lastStatus = Clock::now(), lastAdbPoll = Clock::now() - std::chrono::seconds(10);
+  auto lastStatus = Clock::now();
   uint64_t lastSent = 0, lastBytes = 0;
   auto encodeFrame = [&](ID3D11Texture2D* tex, uint64_t timestamp) {
     bool ok = encoder.encode(tex, timestamp, [&](EncodedPacket&& p) {
@@ -144,17 +160,6 @@ int main(int argc, char** argv) {
         break;
     }
 
-    // --- ADB supervision: (re)create the reverse tunnel whenever the device (re)appears ---
-    if (now - lastAdbPoll > std::chrono::seconds(2)) {
-      lastAdbPoll = now;
-      auto st = adb::deviceState(requestedSerial, activeSerial);
-      if (st != lastAdb) std::printf("[adb] %s\n", adb::describe(st));
-      if (st == adb::State::Ready && (lastAdb != adb::State::Ready || !stats.connected)) {
-        if (!adb::ensureReverse(cfg.port, activeSerial)) std::printf("[adb] reverse failed\n");
-      }
-      lastAdb = st;
-    }
-
     if (!streamingActive) {
       Sleep(50);
       continue;
@@ -177,6 +182,9 @@ int main(int argc, char** argv) {
     }
     if (!encReady) {
       // Encode at the captured size so the tablet gets a 1:1 picture.
+      // The tablet only learns the size from CONFIG, so make it reconnect if it changed.
+      if (server.hasClient() && (streamWidth != cap.width() || streamHeight != cap.height()))
+        server.dropClient();
       streamWidth = cap.width();
       streamHeight = cap.height();
       encReady = encoder.init(cap.device(), cap.context(), streamWidth.load(), streamHeight.load(), cfg.fps,
@@ -229,6 +237,7 @@ int main(int argc, char** argv) {
   controlState.setStreaming(false);
   controlState.setConnected(false);
   server.stop();
+  if (adbThread.joinable()) adbThread.join();
   if (guiThread.joinable()) guiThread.join();
   return guiResult.load();
 }

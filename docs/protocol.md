@@ -78,6 +78,7 @@ Dimensions are limited to 256x256.
    and sends cursor updates. A requested IDR uses the most recently captured desktop image even if
    the desktop has remained static.
 3. PC streams VIDEO; both sides exchange PING/PONG every second for RTT.
+   If the captured size changes, the PC disconnects so the reconnect delivers a new CONFIG.
 4. On disconnect (either side) the PC returns to `accept()`; Android retries every 1 s and shows
    waiting/reconnecting status. Android requests IDR after decoder/surface reset, malformed video,
    or a prolonged output stall.

@@ -4,9 +4,11 @@ import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -26,6 +28,9 @@ class InputSender(
     private var lastY = 0f
     private var lastCentroidY = 0f
     private var downAt = 0L
+    private var downX = 0f
+    private var downY = 0f
+    private var downCentroidY = 0f
     private var moved = false
     private var twoFingerGesture = false
     private var directScroll = false
@@ -129,6 +134,8 @@ class InputSender(
                 downAt = e.eventTime
                 lastX = e.x
                 lastY = e.y
+                downX = e.x
+                downY = e.y
                 moved = false
                 twoFingerGesture = false
                 moveFallback(cursorX, cursorY)
@@ -138,15 +145,18 @@ class InputSender(
                 if (e.pointerCount >= 2) {
                     twoFingerGesture = true
                     lastCentroidY = (e.getY(0) + e.getY(1)) * 0.5f
+                    downCentroidY = lastCentroidY
                 }
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
+                // Fingers jitter during a tap; only travel beyond the system slop counts as a move.
+                val tapSlop = ViewConfiguration.get(v.context).scaledTouchSlop
                 if (e.pointerCount >= 2 && twoFingerGesture) {
                     val centroid = (e.getY(0) + e.getY(1)) * 0.5f
                     val dy = centroid - lastCentroidY
+                    if (abs(centroid - downCentroidY) > tapSlop) moved = true
                     if (abs(dy) > 0.5f) {
-                        moved = true
                         conn.sendScroll(
                             0f, -dy / (40f * v.resources.displayMetrics.density), cursorX, cursorY
                         )
@@ -158,7 +168,7 @@ class InputSender(
                     val density = v.resources.displayMetrics.density
                     val speed = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
                     val acceleration = 1f + min(speed / (30f * density), 2f)
-                    if (abs(dx) + abs(dy) > 0.1f) moved = true
+                    if (abs(e.x - downX) > tapSlop || abs(e.y - downY) > tapSlop) moved = true
                     cursorX = (cursorX + dx * acceleration / w).coerceIn(0f, 1f)
                     cursorY = (cursorY + dy * acceleration / h).coerceIn(0f, 1f)
                     moveFallback(cursorX, cursorY)
@@ -240,10 +250,14 @@ class InputSender(
             val x = (e.getX(i) / w).coerceIn(0f, 1f)
             val y = (e.getY(i) / h).coerceIn(0f, 1f)
             val type = toolFor(toolType)
-            val buttons = if (type == Protocol.TOOL_STYLUS || type == Protocol.TOOL_ERASER) barrel(e) else 0
+            val buttons = when (type) {
+                Protocol.TOOL_STYLUS, Protocol.TOOL_ERASER -> barrel(e)
+                Protocol.TOOL_MOUSE -> if (e.buttonState and MotionEvent.BUTTON_SECONDARY != 0) 2 else 1
+                else -> 0
+            }
             putEvent(
                 buffer, e.getPointerId(i), action, type, buttons, x, y,
-                e.getPressure(i).coerceIn(0f, 1f), tiltX(e), tiltY(e)
+                e.getPressure(i).coerceIn(0f, 1f), tiltX(e, i), tiltY(e, i)
             )
             if (type == Protocol.TOOL_MOUSE) moveFallback(x, y)
         }
@@ -276,16 +290,18 @@ class InputSender(
     private fun barrel(e: MotionEvent) =
         if (e.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0) 1 else 0
 
-    private fun tiltX(e: MotionEvent): Float {
-        val tilt = e.getAxisValue(MotionEvent.AXIS_TILT)
-        val azimuth = e.getAxisValue(MotionEvent.AXIS_ORIENTATION)
-        return Math.toDegrees((sin(tilt) * cos(azimuth)).toDouble()).toFloat().coerceIn(-90f, 90f)
-    }
+    // Android gives tilt from vertical plus the direction the tip points (0 = up, +PI/2 = right).
+    // Windows wants degrees of lean: +X when the pen leans right, +Y when it leans toward the user.
+    private fun tiltX(e: MotionEvent, i: Int = 0) =
+        axisTilt(e, i, -sin(e.getAxisValue(MotionEvent.AXIS_ORIENTATION, i)))
 
-    private fun tiltY(e: MotionEvent): Float {
-        val tilt = e.getAxisValue(MotionEvent.AXIS_TILT)
-        val azimuth = e.getAxisValue(MotionEvent.AXIS_ORIENTATION)
-        return Math.toDegrees((sin(tilt) * sin(azimuth)).toDouble()).toFloat().coerceIn(-90f, 90f)
+    private fun tiltY(e: MotionEvent, i: Int = 0) =
+        axisTilt(e, i, cos(e.getAxisValue(MotionEvent.AXIS_ORIENTATION, i)))
+
+    private fun axisTilt(e: MotionEvent, i: Int, direction: Float): Float {
+        val tilt = e.getAxisValue(MotionEvent.AXIS_TILT, i)
+        return Math.toDegrees(atan2(sin(tilt) * direction, cos(tilt)).toDouble()).toFloat()
+            .coerceIn(-90f, 90f)
     }
 
     private fun moveFallback(x: Float, y: Float) {

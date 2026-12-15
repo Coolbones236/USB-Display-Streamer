@@ -173,6 +173,12 @@ void Server::stop() {
   if (wsaStarted_) { WSACleanup(); wsaStarted_ = false; }
 }
 
+void Server::dropClient() {
+  std::lock_guard<std::mutex> l(socketMu_);
+  // shutdown only: the accept thread still owns the socket and closes it.
+  if (activeClient_ != ~0ull) shutdown((SOCKET)activeClient_, SD_BOTH);
+}
+
 void Server::closeClient(uintptr_t sock) {
   SOCKET c = INVALID_SOCKET;
   {
@@ -387,7 +393,12 @@ void Server::enqueueCursor(std::vector<uint8_t>&& frame) {
   for (auto it = q_.begin(); it != q_.end();) {
     proto::Header h{};
     if (it->bytes.size() >= sizeof(h)) std::memcpy(&h, it->bytes.data(), sizeof(h));
-    if (it->bytes.size() >= sizeof(h) && h.type == proto::CURSOR) it = q_.erase(it);
+    // A queued shape must survive position-only updates, or the tablet keeps the old pointer.
+    proto::Header next{};
+    std::memcpy(&next, frame.data(), sizeof(next));
+    const bool superseded = h.type == proto::CURSOR &&
+        (!(h.flags & proto::CURSOR_SHAPE) || (next.flags & proto::CURSOR_SHAPE));
+    if (it->bytes.size() >= sizeof(h) && superseded) it = q_.erase(it);
     else ++it;
   }
   q_.push_back({std::move(frame), false});

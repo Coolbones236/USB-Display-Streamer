@@ -209,6 +209,7 @@ android/                      # Kotlin viewer (MediaCodec, SurfaceView)
 - **Frame Pacing:** The newest captured frame is encoded when the next `fps` slot is due, ensuring a 30 fps stream from a 60 Hz monitor always shows the latest picture.
 - **Resilient Reconnects:** The streamer's accept loop, the app's 1-second retry loop, and the `adb` supervisor thread (which re-creates the reverse tunnel) allow seamless unplug/replug and restarts.
 - **Touch Mapping:** The app letterboxes the video and sends normalized coordinates, which the PC maps directly to the virtual monitor's rectangle.
+- **GPU Path:** The encoder uses D3D11 hardware frames with BGRA input to match the Desktop Duplication texture format.
 
 ### Known Limitations
 - NVIDIA/NVENC only (no AMD/Intel encoder fallback yet).

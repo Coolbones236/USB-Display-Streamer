@@ -23,6 +23,7 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
     val renderedFrames = AtomicInteger(0)
     @Volatile var decodeMs = 0.0
     @Volatile var lastOutputNs = 0L
+    @Volatile var lastInputNs = 0L
 
     @Synchronized
     fun setSurface(s: Surface?) {
@@ -96,6 +97,7 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
     @Synchronized
     fun feed(data: ByteArray, key: Boolean) {
         val mc = codec ?: return
+        lastInputNs = System.nanoTime()
         if (!hasAnnexBStartCode(data)) {
             waitingForKey = true
             onNeedKeyframe()

@@ -52,14 +52,8 @@ void InputInjector::injectMouse(const proto::TouchEvent& e) {
   } else if (e.action == proto::DOWN && right && !mouseRightDown_) {
     input.mi.dwFlags |= MOUSEEVENTF_RIGHTDOWN;
     mouseRightDown_ = true;
-  } else if ((e.action == proto::UP || e.action == proto::CANCEL) && right && mouseRightDown_) {
-    input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
-    mouseRightDown_ = false;
-  } else if ((e.action == proto::UP || e.action == proto::CANCEL) && !right && mouseLeftDown_) {
-    input.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
-    mouseLeftDown_ = false;
-  }
-  if (e.action == proto::CANCEL) {
+  } else if (e.action == proto::UP || e.action == proto::CANCEL) {
+    // Android reports no buttons on release, so release whatever is held.
     if (mouseLeftDown_) input.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
     if (mouseRightDown_) input.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
     mouseLeftDown_ = mouseRightDown_ = false;
@@ -96,7 +90,22 @@ void InputInjector::scroll(float x, float y, float cursorX, float cursorY) {
   }
 }
 
+// Keys that need the extended flag, or Windows treats them as numeric-keypad keys.
+static bool isExtendedKey(uint16_t vk) {
+  return (vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_INSERT || vk == VK_DELETE ||
+      vk == VK_LWIN || vk == VK_RWIN;
+}
+
 void InputInjector::key(uint8_t kind, uint16_t code, bool down) {
+  // Unicode input never triggers shortcuts, so send a real key while Ctrl/Alt/Win is held.
+  if (kind == proto::UNICODE_KEY &&
+      (downKeys_.count(VK_CONTROL) || downKeys_.count(VK_MENU) || downKeys_.count(VK_LWIN))) {
+    const SHORT scan = VkKeyScanW(static_cast<WCHAR>(code));
+    if (scan != -1) {
+      kind = proto::VIRTUAL_KEY;
+      code = LOBYTE(scan);
+    }
+  }
   INPUT input{};
   input.type = INPUT_KEYBOARD;
   if (kind == proto::UNICODE_KEY) {
@@ -105,6 +114,7 @@ void InputInjector::key(uint8_t kind, uint16_t code, bool down) {
   } else {
     input.ki.wVk = code;
     input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+    if (isExtendedKey(code)) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     if (down) downKeys_.insert(code);
     else downKeys_.erase(code);
   }

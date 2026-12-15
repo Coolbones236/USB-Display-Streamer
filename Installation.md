@@ -39,3 +39,15 @@ Turn an Android tablet into a low-latency wired external Windows monitor using a
 1. Open PowerShell or Command Prompt in your extracted streamer folder and list attached displays:
    ```powershell
    .\usb-display.exe --list
+   ```
+2. Edit `config.ini` and set `monitor_match` to part of the virtual monitor's name from that list.
+
+---
+
+## 2. Install and Run
+
+1. Connect the tablet over USB and accept the USB debugging prompt.
+2. Put `app-debug.apk` beside `launch.bat` (from the `usb-display-apk` build artifact).
+3. Double-click `launch.bat`. It installs the app, sets up the USB tunnel, and starts streaming.
+
+Use `-Serial <device-serial>` if more than one Android device is connected.
