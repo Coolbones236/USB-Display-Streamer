@@ -245,11 +245,11 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         this.cfg = cfg
         lastStallRequest = 0L
         ui.post { fitSurface(cfg) }
-        submitDecoder {
-            if (activityResumed) {
-                decoderStartNs = System.nanoTime()
-                decoder.configure(cfg)
-            }
+        // Configure here, on the network thread, so the decoder exists before the first
+        // VIDEO frame (the keyframe) is read. Posting it elsewhere raced and lost that frame.
+        if (activityResumed) {
+            decoderStartNs = System.nanoTime()
+            decoder.configure(cfg)
         }
     }
 
@@ -300,7 +300,12 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             val connected = state == "Connected"
             val nowNs = System.nanoTime()
             val lastFrame = decoder.lastOutputNs.takeIf { it != 0L } ?: decoderStartNs
-            if (connected && lastFrame != 0L && nowNs - lastFrame > 1_000_000_000L &&
+            // A still desktop sends no video, so silence alone is not a stall. Ask for a keyframe
+            // only if nothing was ever shown, or video arrived after the last picture.
+            val lastInput = decoder.lastInputNs
+            val stalled = decoder.lastOutputNs == 0L ||
+                (lastInput > decoder.lastOutputNs && nowNs - lastInput > 1_000_000_000L)
+            if (connected && stalled && lastFrame != 0L && nowNs - lastFrame > 1_000_000_000L &&
                 nowNs - lastStallRequest > 1_000_000_000L) {
                 lastStallRequest = nowNs
                 conn.requestIdr()
@@ -593,7 +598,9 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             isFocusable = true
             isFocusableInTouchMode = true
             setSingleLine(true)
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                // Stops keyboards holding back a word until space: each letter is sent as typed.
+                android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             imeOptions = EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         }
 

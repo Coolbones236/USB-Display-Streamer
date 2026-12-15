@@ -76,8 +76,8 @@ int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
     return cachedDesc.Width != desc.Width || cachedDesc.Height != desc.Height ||
         cachedDesc.Format != desc.Format;
   }();
-  if (info.TotalMetadataBufferSize == 0 && !needsBaseline) {
-    releaseFrame();  // No dirty/move rects: cursor-only or otherwise unchanged.
+  if (info.LastPresentTime.QuadPart == 0 && !needsBaseline) {
+    releaseFrame();  // Cursor-only update: the desktop image did not change.
     return 0;
   }
   ComPtr<ID3D11Texture2D> cached;

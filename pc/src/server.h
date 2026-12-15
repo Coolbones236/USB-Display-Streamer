@@ -28,6 +28,8 @@ class Server {
 
   bool start();
   void stop();
+  // Disconnect the current client (it reconnects and receives a fresh CONFIG).
+  void dropClient();
 
   void onTouch(TouchHandler h) { touch_ = std::move(h); }
   void onScroll(ScrollHandler h) { scroll_ = std::move(h); }

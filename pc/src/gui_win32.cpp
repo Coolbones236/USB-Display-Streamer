@@ -613,7 +613,7 @@ int run(const std::string& configPath, StreamConfig config, HostControlState& st
   windowClass.hInstance = instance;
   windowClass.lpfnWndProc = windowProc;
   windowClass.lpszClassName = kWindowClass;
-  windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW; UNICODE is not defined
   windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
   if (!RegisterClassExW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
     processRunning.store(false, std::memory_order_release);

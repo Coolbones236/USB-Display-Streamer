@@ -78,6 +78,6 @@ usb-display/
 
 ## Known gaps / next steps
 
-- Settings UI is a config file plus overlay readout (no GUI yet); `config.ini` changes need a restart.
+- Settings changes (control window or `config.ini`) need a restart.
 - No audio, no Wi-Fi, no HDR, no palm rejection tuning.
 - Encoder uses D3D11 hardware frames with BGRA input to match the Desktop Duplication texture format.
