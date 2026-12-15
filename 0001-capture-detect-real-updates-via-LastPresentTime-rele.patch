@@ -1,0 +1,106 @@
+From ebf667ca0e1ee259663afee917b280758f63970d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 00:30:25 -0600
+Subject: [PATCH 1/5] capture: detect real updates via LastPresentTime; release
+ DDA frame early
+
+- Skip a frame only when LastPresentTime is 0 (pointer-only update). The old
+  TotalMetadataBufferSize == 0 test can drop genuine updates on drivers that
+  report no dirty rects (seen with IDD virtual monitors), freezing the picture.
+- Copy the duplicated image into a private texture and release the DDA frame
+  immediately, then encode from the copy. Holding the DDA frame for the whole
+  encode can stall DWM and lower the capture rate.
+- acquire() now returns the private copy (not AddRef'd); main no longer
+  Release()s it.
+
+Not compiled or run: Windows-only code. Marked TODO(verify) where a bind flag
+assumption needs hardware confirmation.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FPu38Ek3Hg9vyt8DBtGdWJ
+---
+ pc/src/capture.cpp | 17 ++++++++++++-----
+ pc/src/capture.h   |  6 ++++--
+ pc/src/main.cpp    |  4 +---
+ 3 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/pc/src/capture.cpp b/pc/src/capture.cpp
+index 44cb0b4..040d944 100644
+--- a/pc/src/capture.cpp
++++ b/pc/src/capture.cpp
+@@ -66,7 +66,7 @@ int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
+   if (FAILED(res.As(&t))) { releaseFrame(); return -1; }
+   D3D11_TEXTURE2D_DESC desc{};
+   t->GetDesc(&desc);
+-  desc.BindFlags = 0;
++  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;  // TODO(verify): input for the video processor
+   desc.MiscFlags = 0;
+   desc.Usage = D3D11_USAGE_DEFAULT;
+   desc.CPUAccessFlags = 0;
+@@ -76,12 +76,15 @@ int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
+     return cachedDesc.Width != desc.Width || cachedDesc.Height != desc.Height ||
+         cachedDesc.Format != desc.Format;
+   }();
+-  if (info.TotalMetadataBufferSize == 0 && !needsBaseline) {
+-    releaseFrame();  // No dirty/move rects: cursor-only or otherwise unchanged.
++  // LastPresentTime == 0 means this update only moved/changed the mouse pointer; the desktop image
++  // is unchanged. (Do not test TotalMetadataBufferSize: some drivers, including virtual display
++  // drivers, report no dirty rects for frames that did change, which froze the stream.)
++  if (info.LastPresentTime.QuadPart == 0 && !needsBaseline) {
++    releaseFrame();
+     return 0;
+   }
+-  ComPtr<ID3D11Texture2D> cached;
+   if (needsBaseline) {
++    ComPtr<ID3D11Texture2D> cached;
+     if (FAILED(dev_->CreateTexture2D(&desc, nullptr, &cached))) {
+       releaseFrame();
+       return -1;
+@@ -89,7 +92,11 @@ int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
+     lastFrame_ = cached;
+   }
+   ctx_->CopyResource(lastFrame_.Get(), t.Get());
+-  *tex = t.Detach();  // caller must Release() after use
++  // The copy is queued on the same context, so the duplication frame can be handed back to DWM
++  // right away instead of staying locked for the whole encode.
++  t.Reset();
++  releaseFrame();
++  *tex = lastFrame_.Get();  // not AddRef'd; valid until the next acquire() or init()
+   return 1;
+ }
+ 
+diff --git a/pc/src/capture.h b/pc/src/capture.h
+index ad1d513..a732b33 100644
+--- a/pc/src/capture.h
++++ b/pc/src/capture.h
+@@ -9,8 +9,10 @@ class Capture {
+  public:
+   bool init(const std::wstring& gdiName);
+ 
+-  // Waits up to timeoutMs for a new frame. On success `tex` is the desktop image
+-  // (valid until releaseFrame()). Returns 1 = new frame, 0 = timeout, -1 = fatal (re-init needed).
++  // Waits up to timeoutMs for a new frame. On success `tex` points at a private copy of the desktop
++  // image (the same texture lastFrame() returns). It is NOT AddRef'd: do not Release() it, and do
++  // not use it after the next acquire()/init(). The duplication frame itself is already released.
++  // Returns 1 = new frame, 0 = timeout, -1 = fatal (re-init needed).
+   int acquire(UINT timeoutMs, ID3D11Texture2D** tex);
+   void releaseFrame();
+   ID3D11Texture2D* lastFrame() const { return lastFrame_.Get(); }
+diff --git a/pc/src/main.cpp b/pc/src/main.cpp
+index e630a2c..ddf7b01 100644
+--- a/pc/src/main.cpp
++++ b/pc/src/main.cpp
+@@ -201,9 +201,7 @@ int main(int argc, char** argv) {
+       }
+       if (r == 1) {
+         uint64_t t = nowUs();
+-        encodeFrame(tex, t);
+-        tex->Release();
+-        cap.releaseFrame();
++        encodeFrame(tex, t);  // `tex` is Capture's private copy; no Release() needed
+       } else if (encoder.keyframePending() && cap.lastFrame()) {
+         encodeFrame(cap.lastFrame(), nowUs());
+       }
+-- 
+2.43.0
+

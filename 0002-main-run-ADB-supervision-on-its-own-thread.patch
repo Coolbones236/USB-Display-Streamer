@@ -1,0 +1,82 @@
+From a39ec2fdea83002dbb7a96060b65d2232c858cf2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 00:30:42 -0600
+Subject: [PATCH 2/5] main: run ADB supervision on its own thread
+
+`adb devices` and `adb reverse` spawn processes (5 s timeout each) and were
+run synchronously inside the capture/encode loop every 2 s, which could stall
+frames whenever adb was slow or had to start its server. Move the polling to
+a dedicated thread that exits promptly on shutdown.
+
+Behaviour is otherwise unchanged (same state logging and reverse re-creation
+conditions). Not compiled: Windows-only code.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FPu38Ek3Hg9vyt8DBtGdWJ
+---
+ pc/src/main.cpp | 34 ++++++++++++++++++++--------------
+ 1 file changed, 20 insertions(+), 14 deletions(-)
+
+diff --git a/pc/src/main.cpp b/pc/src/main.cpp
+index ddf7b01..c0a4193 100644
+--- a/pc/src/main.cpp
++++ b/pc/src/main.cpp
+@@ -112,10 +112,25 @@ int main(int argc, char** argv) {
+   bool capReady = false, encReady = false;
+   bool streamingActive = true;
+   MonitorInfo mon;
+-  adb::State lastAdb = adb::State::NoAdb;
+-  std::string activeSerial;
+-  auto lastStatus = Clock::now(), lastAdbPoll = Clock::now() - std::chrono::seconds(10);
++  auto lastStatus = Clock::now();
+   uint64_t lastSent = 0, lastBytes = 0;
++
++  // ADB supervision runs on its own thread: `adb devices` / `adb reverse` spawn processes and can
++  // take hundreds of ms (seconds if the adb server has to start), which would stall capture.
++  // It (re)creates the reverse tunnel whenever the device (re)appears or the client is missing.
++  std::thread adbThread([&] {
++    adb::State lastAdb = adb::State::NoAdb;
++    std::string activeSerial;
++    while (g_run) {
++      const auto st = adb::deviceState(requestedSerial, activeSerial);
++      if (st != lastAdb) std::printf("[adb] %s\n", adb::describe(st));
++      if (st == adb::State::Ready && (lastAdb != adb::State::Ready || !stats.connected)) {
++        if (!adb::ensureReverse(cfg.port, activeSerial)) std::printf("[adb] reverse failed\n");
++      }
++      lastAdb = st;
++      for (int i = 0; i < 20 && g_run; ++i) Sleep(100);  // poll every 2 s, but exit promptly
++    }
++  });
+   auto encodeFrame = [&](ID3D11Texture2D* tex, uint64_t timestamp) {
+     bool ok = encoder.encode(tex, timestamp, [&](EncodedPacket&& p) {
+       server.sendVideo(p.data.data(), p.data.size(), p.key, p.ptsUs);
+@@ -144,17 +159,6 @@ int main(int argc, char** argv) {
+         break;
+     }
+ 
+-    // --- ADB supervision: (re)create the reverse tunnel whenever the device (re)appears ---
+-    if (now - lastAdbPoll > std::chrono::seconds(2)) {
+-      lastAdbPoll = now;
+-      auto st = adb::deviceState(requestedSerial, activeSerial);
+-      if (st != lastAdb) std::printf("[adb] %s\n", adb::describe(st));
+-      if (st == adb::State::Ready && (lastAdb != adb::State::Ready || !stats.connected)) {
+-        if (!adb::ensureReverse(cfg.port, activeSerial)) std::printf("[adb] reverse failed\n");
+-      }
+-      lastAdb = st;
+-    }
+-
+     if (!streamingActive) {
+       Sleep(50);
+       continue;
+@@ -226,6 +230,8 @@ int main(int argc, char** argv) {
+   }
+   controlState.setStreaming(false);
+   controlState.setConnected(false);
++  g_run = false;  // make sure the ADB thread stops even if the loop exited for another reason
++  if (adbThread.joinable()) adbThread.join();
+   server.stop();
+   if (guiThread.joinable()) guiThread.join();
+   return guiResult.load();
+-- 
+2.43.0
+

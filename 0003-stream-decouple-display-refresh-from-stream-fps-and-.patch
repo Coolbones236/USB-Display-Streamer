@@ -1,0 +1,183 @@
+From 9ac4bad8fbd2fec338e8da33b57aab43b69daee1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 00:31:22 -0600
+Subject: [PATCH 3/5] stream: decouple display refresh from stream fps and pace
+ encodes
+
+- New [display] display_hz (default 60). The virtual monitor is set to
+  max(display_hz, fps) instead of fps, so a 30 fps stream no longer drops the
+  whole Windows desktop to 30 Hz.
+- Encode at most `fps` frames per second: keep the newest captured image and
+  encode it when the next slot is due (with 1/4-interval slack), so a 30 fps
+  stream from a 60 Hz display still shows the latest picture. Static-desktop
+  keyframe requests still re-encode the cached image.
+- Tests cover display_hz parsing and range validation.
+
+Not compiled or run: Windows-only code.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FPu38Ek3Hg9vyt8DBtGdWJ
+---
+ config.ini                     |  5 ++++-
+ pc/src/config.cpp              |  4 ++++
+ pc/src/config.h                |  4 ++++
+ pc/src/main.cpp                | 40 ++++++++++++++++++++++++++++------
+ pc/tests/config_validation.cpp | 19 ++++++++++++++++
+ 5 files changed, 64 insertions(+), 8 deletions(-)
+
+diff --git a/config.ini b/config.ini
+index d366f7a..e8ac98f 100644
+--- a/config.ini
++++ b/config.ini
+@@ -10,7 +10,10 @@ codec = h264          ; h264 or hevc
+ ; Substring matched against the monitor's device string (EnumDisplayDevices).
+ ; Run `usb-display.exe --list` to see candidates.
+ monitor_match = Virtual Display Driver
+-apply_mode = true     ; try to set width x height @ fps on the virtual monitor
++apply_mode = true     ; try to set width x height on the virtual monitor
++display_hz = 60       ; virtual monitor refresh rate (the applied rate is max(display_hz, fps)).
++                      ; [video] fps only sets how often frames are encoded, so fps = 30 no longer
++                      ; drops the whole Windows desktop to 30 Hz.
+ 
+ [net]
+ port = 27183
+diff --git a/pc/src/config.cpp b/pc/src/config.cpp
+index e3a3666..9dcd55f 100644
+--- a/pc/src/config.cpp
++++ b/pc/src/config.cpp
+@@ -89,6 +89,10 @@ bool loadConfig(const std::string& path, Config& cfg, std::string& error) {
+       else if (key == "apply_mode") {
+         if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+         parsed.applyMode = flag;
++      } else if (key == "display_hz") {
++        if (!parseInt(value, number)) return fail(key, "expected an integer");
++        if (number < 24 || number > 360) return fail(key, "must be in range 24..360");
++        parsed.displayHz = number;
+       } else return fail(key, "unknown key in [display]");
+     } else if (section == "net") {
+       if (key != "port") return fail(key, "unknown key in [net]");
+diff --git a/pc/src/config.h b/pc/src/config.h
+index 85a6db8..7fb5a0f 100644
+--- a/pc/src/config.h
++++ b/pc/src/config.h
+@@ -3,6 +3,10 @@
+ 
+ struct Config {
+   int width = 1920, height = 1200, fps = 60, bitrateKbps = 20000;
++  // Refresh rate requested for the virtual monitor. Independent of `fps` (the stream/encode rate):
++  // a 30 fps stream should not drop the whole Windows desktop to 30 Hz. The applied rate is
++  // max(displayHz, fps).
++  int displayHz = 60;
+   bool hevc = false;
+   std::string monitorMatch = "Virtual";
+   bool applyMode = true;
+diff --git a/pc/src/main.cpp b/pc/src/main.cpp
+index c0a4193..b49ba82 100644
+--- a/pc/src/main.cpp
++++ b/pc/src/main.cpp
+@@ -1,4 +1,5 @@
+ #include <windows.h>
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <csignal>
+@@ -115,6 +116,13 @@ int main(int argc, char** argv) {
+   auto lastStatus = Clock::now();
+   uint64_t lastSent = 0, lastBytes = 0;
+ 
++  // Frame pacing: the virtual monitor may refresh faster than the stream fps. Keep only the newest
++  // captured image and encode it when the next encode slot is due, so a 30 fps stream on a 60 Hz
++  // display still gets the latest picture and never encodes more than `fps` frames per second.
++  const auto frameInterval = std::chrono::microseconds(1'000'000 / cfg.fps);
++  auto nextEncode = Clock::now();
++  bool framePending = false;
++
+   // ADB supervision runs on its own thread: `adb devices` / `adb reverse` spawn processes and can
+   // take hundreds of ms (seconds if the adb server has to start), which would stall capture.
+   // It (re)creates the reverse tunnel whenever the device (re)appears or the client is missing.
+@@ -171,8 +179,10 @@ int main(int argc, char** argv) {
+         Sleep(1000);
+         continue;
+       }
+-      if (cfg.applyMode && !display::applyMode(mon, cfg.width, cfg.height, cfg.fps))
+-        std::printf("[display] could not set %dx%d@%d; using current mode\n", cfg.width, cfg.height, cfg.fps);
++      framePending = false;  // any cached frame belongs to the old capture session
++      const int displayHz = std::max(cfg.displayHz, cfg.fps);  // never refresh slower than we stream
++      if (cfg.applyMode && !display::applyMode(mon, cfg.width, cfg.height, displayHz))
++        std::printf("[display] could not set %dx%d@%d; using current mode\n", cfg.width, cfg.height, displayHz);
+       display::find(cfg.monitorMatch, mon);  // refresh rect after a mode change
+       input.setTarget(mon.rect);
+       capReady = cap.init(mon.gdiName);
+@@ -195,18 +205,34 @@ int main(int argc, char** argv) {
+       server.sendCursor(mon.rect.left, mon.rect.top, mon.rect.right - mon.rect.left,
+                         mon.rect.bottom - mon.rect.top);
+       ID3D11Texture2D* tex = nullptr;
+-      int r = cap.acquire(1000 / cfg.fps + 2, &tex);
++      // Wait for a new desktop image, but not past the moment a pending frame becomes due.
++      UINT timeoutMs = 1000 / cfg.fps + 2;
++      if (framePending) {
++        const auto dueMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++            nextEncode - Clock::now()).count();
++        timeoutMs = (UINT)std::clamp<long long>(dueMs, 0, timeoutMs);
++      }
++      int r = cap.acquire(timeoutMs, &tex);
+       if (r < 0) {  // ACCESS_LOST: resolution change, secure desktop, GPU reset
+         std::printf("[capture] lost, re-initializing\n");
+         streamReady = false;
+         capReady = false;
++        framePending = false;
+         Sleep(200);
+         continue;
+       }
+-      if (r == 1) {
+-        uint64_t t = nowUs();
+-        encodeFrame(tex, t);  // `tex` is Capture's private copy; no Release() needed
+-      } else if (encoder.keyframePending() && cap.lastFrame()) {
++      if (r == 1) framePending = true;  // `tex` is Capture's private copy of the newest image
++
++      const auto encodeTime = Clock::now();
++      // 1/4-interval slack so a stream at the display's own refresh rate is not delayed by jitter.
++      if (framePending && cap.lastFrame() && encodeTime + frameInterval / 4 >= nextEncode) {
++        encodeFrame(cap.lastFrame(), nowUs());
++        framePending = false;
++        // Advance one slot; if we fell more than a slot behind (idle desktop), restart the cadence.
++        nextEncode = (encodeTime - nextEncode > frameInterval) ? encodeTime + frameInterval
++                                                               : nextEncode + frameInterval;
++      } else if (r == 0 && !framePending && encoder.keyframePending() && cap.lastFrame()) {
++        // Static desktop but the tablet needs a keyframe (connect / REQ_IDR): re-encode the last image.
+         encodeFrame(cap.lastFrame(), nowUs());
+       }
+     }
+diff --git a/pc/tests/config_validation.cpp b/pc/tests/config_validation.cpp
+index 16825ab..f82c361 100644
+--- a/pc/tests/config_validation.cpp
++++ b/pc/tests/config_validation.cpp
+@@ -40,6 +40,25 @@ int main() {
+     std::filesystem::remove(path);
+     return 3;
+   }
++
++  {
++    std::ofstream file(path);
++    file << "[display]\ndisplay_hz=90\n";
++  }
++  if (!loadConfig(path.string(), config, error) || config.displayHz != 90) {
++    std::filesystem::remove(path);
++    return 4;
++  }
++
++  {
++    std::ofstream file(path);
++    file << "[display]\ndisplay_hz=5\n";
++  }
++  if (loadConfig(path.string(), config, error) || error.find("display_hz") == std::string::npos ||
++      config.displayHz != 90) {
++    std::filesystem::remove(path);
++    return 5;
++  }
+   std::filesystem::remove(path);
+   return 0;
+ }
+-- 
+2.43.0
+
