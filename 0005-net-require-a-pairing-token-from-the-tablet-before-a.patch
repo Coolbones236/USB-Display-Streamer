@@ -1,0 +1,771 @@
+From 98a0fc2ad8f87a14c7f9089f6e9cd922d5bc24c6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 00:34:03 -0600
+Subject: [PATCH 5/5] net: require a pairing token from the tablet before
+ accepting input
+
+The streamer listened on 127.0.0.1 with no authentication, and the protocol
+carries KEY (virtual keys / Unicode) and touch events that are injected into
+Windows. Any local process or other Windows user could connect and type.
+
+- HELLO may carry a 16-byte pairing token (payload 7 or 23 bytes; old 7-byte
+  HELLOs are still parsed but rejected while a token is required).
+- Token lives in %LOCALAPPDATA%\usb-display\token (32 hex digits, created from
+  BCryptGenRandom on first use); verified with a constant-time compare.
+- New [net] token_required (default true) as an escape hatch; main warns when
+  it is disabled.
+- run.ps1 / install-and-run.ps1 read or create the same file (Get-UsbDisplayToken)
+  and pass it to the app as the `token` intent extra; the app stores it in
+  private SharedPreferences so manual launches keep working.
+- Tests: server-token-auth (wrong/missing/right token), config parsing for the
+  new key. docs/protocol.md and README describe the handshake.
+
+Limits: same-user processes can still read the token file (they can already
+inject input as that user); a local process can still hold the accept loop for
+the 3 s HELLO timeout. Windows/Android code not compiled or run; portable
+parts (config parsing, token helpers) were built and run on Linux.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FPu38Ek3Hg9vyt8DBtGdWJ
+---
+ README.md                                     |   6 +
+ .../java/com/example/usbdisplay/Connection.kt |   8 +-
+ .../com/example/usbdisplay/MainActivity.kt    |  10 +-
+ .../java/com/example/usbdisplay/Protocol.kt   |  32 ++++-
+ config.ini                                    |   4 +
+ docs/protocol.md                              |   9 +-
+ pc/CMakeLists.txt                             |  12 +-
+ pc/src/auth.cpp                               |  80 ++++++++++++
+ pc/src/auth.h                                 |  56 +++++++++
+ pc/src/config.cpp                             |  12 +-
+ pc/src/config.h                               |   1 +
+ pc/src/main.cpp                               |  13 ++
+ pc/src/protocol.h                             |   2 +
+ pc/src/server.cpp                             |  13 +-
+ pc/src/server.h                               |   8 ++
+ pc/tests/config_validation.cpp                |  18 +++
+ pc/tests/server_auth.cpp                      | 115 ++++++++++++++++++
+ scripts/common.ps1                            |  40 ++++++
+ scripts/install-and-run.ps1                   |   3 +-
+ scripts/run.ps1                               |   3 +-
+ 20 files changed, 428 insertions(+), 17 deletions(-)
+ create mode 100644 pc/src/auth.cpp
+ create mode 100644 pc/src/auth.h
+ create mode 100644 pc/tests/server_auth.cpp
+
+diff --git a/README.md b/README.md
+index 2ce5c1d..36b5719 100644
+--- a/README.md
++++ b/README.md
+@@ -60,6 +60,12 @@ usb-display/
+    Starting `usb-display.exe` opens its native host control window. The stream starts as before;
+    use the window to stop/start streaming, save settings (which take effect after restart), check
+    ADB, or launch the Android viewer without starting a second streamer.
++   **Pairing token:** the streamer only accepts a tablet that presents the token stored in
++   `%LOCALAPPDATA%\usb-display\token`. `run.ps1` / `install-and-run.ps1` pass it to the app
++   automatically and the app remembers it. If you start the app by hand before it has ever been
++   launched through a script, it keeps retrying; the PC console says "rejected client". Delete the
++   token file to rotate it (then relaunch through a script). `[net] token_required = false` turns
++   this off, which is not recommended.
+ 5. Press a volume key on the tablet to toggle the stats overlay (fps, decode time, RTT, bitrate).
+    It is always shown while disconnected, with the reason. The PC console prints a matching
+    status line once per second (fps, Mbps, encode ms, RTT, dropped frames).
+diff --git a/android/app/src/main/java/com/example/usbdisplay/Connection.kt b/android/app/src/main/java/com/example/usbdisplay/Connection.kt
+index 8315842..a34be36 100644
+--- a/android/app/src/main/java/com/example/usbdisplay/Connection.kt
++++ b/android/app/src/main/java/com/example/usbdisplay/Connection.kt
+@@ -14,7 +14,11 @@ import java.util.concurrent.atomic.AtomicLong
+  * Connects to the PC through the `adb reverse` tunnel (127.0.0.1:port on the tablet) and keeps
+  * retrying every second, so unplugging/replugging the cable or restarting the PC service just works.
+  */
+-class Connection(private val port: Int, private val listener: Listener) {
++class Connection(
++    private val port: Int,
++    private val listener: Listener,
++    private val token: ByteArray? = null,
++) {
+ 
+     interface Listener {
+         fun onState(text: String)
+@@ -73,7 +77,7 @@ class Connection(private val port: Int, private val listener: Listener) {
+                 out = o
+                 Protocol.writeFrame(
+                     o, Protocol.HELLO, 0, nowUs(),
+-                    Protocol.helloPayload(screenW, screenH, hz, Protocol.supportedCodecMask())
++                    Protocol.helloPayload(screenW, screenH, hz, Protocol.supportedCodecMask(), token)
+                 )
+                 lastIdrRequestUs.set(0)
+                 hasConnectedOnce = true
+diff --git a/android/app/src/main/java/com/example/usbdisplay/MainActivity.kt b/android/app/src/main/java/com/example/usbdisplay/MainActivity.kt
+index b3c0587..2f6b7af 100644
+--- a/android/app/src/main/java/com/example/usbdisplay/MainActivity.kt
++++ b/android/app/src/main/java/com/example/usbdisplay/MainActivity.kt
+@@ -120,7 +120,15 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
+         goImmersive()
+ 
+         val port = intent.getIntExtra("port", 27183).takeIf { it in 1..65535 } ?: 27183
+-        conn = Connection(port, this)
++        // The launch scripts pass the pairing token as an intent extra; remember it so the app also
++        // works when opened by hand later. The streamer rejects connections without the right token.
++        val prefs = getSharedPreferences("usbdisplay", Context.MODE_PRIVATE)
++        val launchToken = intent.getStringExtra("token")
++        if (Protocol.parseToken(launchToken) != null) {
++            prefs.edit().putString("token", launchToken!!.lowercase()).apply()
++        }
++        val token = Protocol.parseToken(prefs.getString("token", null))
++        conn = Connection(port, this, token)
+         decoder = VideoDecoder { conn.requestIdr() }
+         input = InputSender(conn, mouseCursor::updatePosition)
+         surfaceView.holder.addCallback(this)
+diff --git a/android/app/src/main/java/com/example/usbdisplay/Protocol.kt b/android/app/src/main/java/com/example/usbdisplay/Protocol.kt
+index cdd330c..a28b381 100644
+--- a/android/app/src/main/java/com/example/usbdisplay/Protocol.kt
++++ b/android/app/src/main/java/com/example/usbdisplay/Protocol.kt
+@@ -88,10 +88,36 @@ object Protocol {
+         return true
+     }
+ 
+-    fun helloPayload(width: Int, height: Int, hz: Int, codecMask: Int): ByteArray =
+-        ByteBuffer.allocate(7).order(ByteOrder.LITTLE_ENDIAN)
++    const val TOKEN_BYTES = 16
++
++    /** Parses a pairing token given as exactly 32 ASCII hex digits; null if absent or malformed. */
++    fun parseToken(hex: String?): ByteArray? {
++        if (hex == null || hex.length != TOKEN_BYTES * 2) return null
++        fun value(c: Char): Int = when (c) {
++            in '0'..'9' -> c - '0'
++            in 'a'..'f' -> c - 'a' + 10
++            in 'A'..'F' -> c - 'A' + 10
++            else -> -1
++        }
++        val out = ByteArray(TOKEN_BYTES)
++        for (i in 0 until TOKEN_BYTES) {
++            val hi = value(hex[2 * i])
++            val lo = value(hex[2 * i + 1])
++            if (hi < 0 || lo < 0) return null
++            out[i] = ((hi shl 4) or lo).toByte()
++        }
++        return out
++    }
++
++    /** HELLO payload; the optional pairing token is appended after the 7 fixed bytes. */
++    fun helloPayload(width: Int, height: Int, hz: Int, codecMask: Int, token: ByteArray? = null): ByteArray {
++        require(token == null || token.size == TOKEN_BYTES) { "pairing token must be $TOKEN_BYTES bytes" }
++        val b = ByteBuffer.allocate(7 + (token?.size ?: 0)).order(ByteOrder.LITTLE_ENDIAN)
+             .putShort(width.toShort()).putShort(height.toShort()).putShort(hz.toShort())
+-            .put(codecMask.toByte()).array()
++            .put(codecMask.toByte())
++        if (token != null) b.put(token)
++        return b.array()
++    }
+ }
+ 
+ data class StreamConfig(
+diff --git a/config.ini b/config.ini
+index e8ac98f..04faeee 100644
+--- a/config.ini
++++ b/config.ini
+@@ -17,6 +17,10 @@ display_hz = 60       ; virtual monitor refresh rate (the applied rate is max(di
+ 
+ [net]
+ port = 27183
++; Require the tablet app to present a pairing token (stored in %LOCALAPPDATA%\usb-display\token and
++; passed to the app by the launch scripts). Leave this on: with it off, any program on this PC can
++; connect to the port and inject touch and keyboard input.
++token_required = true
+ 
+ [input]
+ enabled = true
+diff --git a/docs/protocol.md b/docs/protocol.md
+index 1a3bf71..61f8ac3 100644
+--- a/docs/protocol.md
++++ b/docs/protocol.md
+@@ -18,7 +18,7 @@ forwards to the PC. All integers are **little-endian**.
+ 
+ | Type | Name   | Dir  | Payload |
+ |-----:|--------|------|---------|
+-| 0x01 | HELLO  | A→PC | `u16 width, u16 height, u16 refresh_hz, u8 codec_mask` (bit0 H.264, bit1 HEVC) |
++| 0x01 | HELLO  | A→PC | `u16 width, u16 height, u16 refresh_hz, u8 codec_mask` (bit0 H.264, bit1 HEVC), optionally followed by a 16-byte pairing token (payload length 7 or 23) |
+ | 0x02 | CONFIG | PC→A | `u8 codec (0=H264,1=HEVC), u16 width, u16 height, u16 fps, u32 bitrate_kbps, u16 port` |
+ | 0x03 | VIDEO  | PC→A | Annex-B NAL units. flags: bit0 = keyframe, bit1 = contains SPS/PPS/VPS |
+ | 0x04 | PING   | both | `u64 echo_token` (sender's pts_us) |
+@@ -70,8 +70,11 @@ Dimensions are limited to 256x256.
+ 
+ ## Session flow
+ 
+-1. Android connects to the configured port and sends HELLO. Its codec mask advertises H.264 and/or
+-   HEVC only when a matching MediaCodec decoder is available. The PC rejects a connection if the
++1. Android connects to the configured port and sends HELLO. Unless `[net] token_required = false`,
++   the PC requires the 16-byte pairing token (`%LOCALAPPDATA%\usb-display\token`, 32 hex digits;
++   the launch scripts pass it to the app as the `token` intent extra) and closes the connection
++   immediately when it is missing or wrong. Otherwise any local process could inject input.
++   Its codec mask advertises H.264 and/or HEVC only when a matching MediaCodec decoder is available. The PC rejects a connection if the
+    configured codec is not advertised. Until capture and the configured NVENC encoder are ready,
+    the PC closes early connections; Android's retry loop reconnects once streaming is available.
+ 2. PC replies CONFIG, including the listener port, then forces an IDR keyframe with parameter sets
+diff --git a/pc/CMakeLists.txt b/pc/CMakeLists.txt
+index 95290c6..a505ce1 100644
+--- a/pc/CMakeLists.txt
++++ b/pc/CMakeLists.txt
+@@ -8,6 +8,7 @@ find_package(FFMPEG REQUIRED)  # vcpkg: ffmpeg[nvcodec]
+ 
+ add_executable(usb-display
+   src/main.cpp
++  src/auth.cpp
+   src/config.cpp
+   src/stream_control.cpp
+   src/gui_win32.cpp
+@@ -22,7 +23,7 @@ target_include_directories(usb-display PRIVATE src ${FFMPEG_INCLUDE_DIRS})
+ target_link_directories(usb-display PRIVATE ${FFMPEG_LIBRARY_DIRS})
+ target_link_libraries(usb-display PRIVATE
+   ${FFMPEG_LIBRARIES}
+-  d3d11 dxgi ws2_32 user32 gdi32)
++  d3d11 dxgi ws2_32 user32 gdi32 bcrypt)
+ target_compile_definitions(usb-display PRIVATE
+   WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+ 
+@@ -43,5 +44,14 @@ if(BUILD_TESTING)
+     target_compile_definitions(server-lifecycle-test PRIVATE
+       WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+     add_test(NAME server-shutdown-connected-client COMMAND server-lifecycle-test)
++
++    add_executable(server-auth-test tests/server_auth.cpp src/server.cpp)
++    target_include_directories(server-auth-test PRIVATE src)
++    set_target_properties(server-auth-test PROPERTIES
++      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
++    target_link_libraries(server-auth-test PRIVATE ws2_32 user32 gdi32)
++    target_compile_definitions(server-auth-test PRIVATE
++      WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
++    add_test(NAME server-token-auth COMMAND server-auth-test)
+   endif()
+ endif()
+diff --git a/pc/src/auth.cpp b/pc/src/auth.cpp
+new file mode 100644
+index 0000000..ec49a2d
+--- /dev/null
++++ b/pc/src/auth.cpp
+@@ -0,0 +1,80 @@
++#include "auth.h"
++
++#include <windows.h>
++#include <bcrypt.h>
++#include <cctype>
++
++namespace auth {
++namespace {
++
++std::wstring tokenDirectory() {
++  wchar_t buffer[MAX_PATH];
++  const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, MAX_PATH);
++  if (n == 0 || n >= MAX_PATH) return {};
++  return std::wstring(buffer, n) + L"\\usb-display";
++}
++
++// Reads and validates an existing token file. Returns false if missing or malformed.
++bool readTokenFile(const std::wstring& path, Token& token) {
++  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
++                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (file == INVALID_HANDLE_VALUE) return false;
++  char buffer[128];
++  DWORD count = 0;
++  const BOOL ok = ReadFile(file, buffer, sizeof buffer, &count, nullptr);
++  CloseHandle(file);
++  if (!ok) return false;
++  std::string text(buffer, count);
++  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
++  size_t first = 0;
++  while (first < text.size() && std::isspace(static_cast<unsigned char>(text[first]))) ++first;
++  return parseTokenHex(text.substr(first), token);
++}
++
++bool writeTokenFile(const std::wstring& path, const Token& token, DWORD disposition,
++                    DWORD& lastError) {
++  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, disposition,
++                            FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (file == INVALID_HANDLE_VALUE) {
++    lastError = GetLastError();
++    return false;
++  }
++  const std::string hex = toHex(token);
++  DWORD written = 0;
++  const BOOL ok = WriteFile(file, hex.data(), static_cast<DWORD>(hex.size()), &written, nullptr);
++  lastError = ok ? ERROR_SUCCESS : GetLastError();
++  CloseHandle(file);
++  return ok && written == hex.size();
++}
++
++}  // namespace
++
++std::string loadOrCreateTokenHex(std::string& error) {
++  const std::wstring dir = tokenDirectory();
++  if (dir.empty()) {
++    error = "LOCALAPPDATA is not set";
++    return {};
++  }
++  CreateDirectoryW(dir.c_str(), nullptr);  // already existing is fine; failures surface below
++  const std::wstring path = dir + L"\\token";
++
++  Token token{};
++  if (readTokenFile(path, token)) return toHex(token);
++
++  if (BCryptGenRandom(nullptr, token.data(), static_cast<ULONG>(token.size()),
++                      BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
++    error = "BCryptGenRandom failed";
++    return {};
++  }
++  DWORD lastError = ERROR_SUCCESS;
++  if (writeTokenFile(path, token, CREATE_NEW, lastError)) return toHex(token);
++  if (lastError == ERROR_FILE_EXISTS || lastError == ERROR_ALREADY_EXISTS) {
++    // Either a script created it a moment ago (use theirs) or the file is malformed (replace it).
++    if (readTokenFile(path, token)) return toHex(token);
++    if (writeTokenFile(path, token, CREATE_ALWAYS, lastError)) return toHex(token);
++  }
++  error = "cannot write token file (Windows error " + std::to_string(lastError) + ")";
++  return {};
++}
++
++}  // namespace auth
+diff --git a/pc/src/auth.h b/pc/src/auth.h
+new file mode 100644
+index 0000000..8801555
+--- /dev/null
++++ b/pc/src/auth.h
+@@ -0,0 +1,56 @@
++#pragma once
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++// Pairing token: 16 random bytes shared by the streamer and the tablet app. Without it, any local
++// process (or other Windows user) could connect to 127.0.0.1:<port> and inject touch/keyboard input.
++namespace auth {
++
++constexpr size_t kTokenBytes = 16;
++using Token = std::array<uint8_t, kTokenBytes>;
++
++inline int hexValue(char c) {
++  if (c >= '0' && c <= '9') return c - '0';
++  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++  return -1;
++}
++
++// Parses exactly 2 * kTokenBytes hex digits (either case).
++inline bool parseTokenHex(const std::string& hex, Token& out) {
++  if (hex.size() != kTokenBytes * 2) return false;
++  for (size_t i = 0; i < kTokenBytes; ++i) {
++    const int hi = hexValue(hex[2 * i]);
++    const int lo = hexValue(hex[2 * i + 1]);
++    if (hi < 0 || lo < 0) return false;
++    out[i] = static_cast<uint8_t>((hi << 4) | lo);
++  }
++  return true;
++}
++
++inline std::string toHex(const Token& token) {
++  static const char digits[] = "0123456789abcdef";
++  std::string out;
++  out.reserve(kTokenBytes * 2);
++  for (uint8_t b : token) {
++    out.push_back(digits[b >> 4]);
++    out.push_back(digits[b & 0x0F]);
++  }
++  return out;
++}
++
++// Constant-time comparison of two kTokenBytes buffers.
++inline bool tokensEqual(const uint8_t* a, const uint8_t* b) {
++  uint8_t diff = 0;
++  for (size_t i = 0; i < kTokenBytes; ++i) diff |= static_cast<uint8_t>(a[i] ^ b[i]);
++  return diff == 0;
++}
++
++// Returns the token stored in %LOCALAPPDATA%\usb-display\token as 32 lowercase hex digits, creating
++// it (cryptographically random) on first use. The scripts in scripts/ read the same file and pass
++// the value to the tablet app. Returns an empty string and sets `error` on failure.
++std::string loadOrCreateTokenHex(std::string& error);
++
++}  // namespace auth
+diff --git a/pc/src/config.cpp b/pc/src/config.cpp
+index 9dcd55f..7a238b5 100644
+--- a/pc/src/config.cpp
++++ b/pc/src/config.cpp
+@@ -95,10 +95,14 @@ bool loadConfig(const std::string& path, Config& cfg, std::string& error) {
+         parsed.displayHz = number;
+       } else return fail(key, "unknown key in [display]");
+     } else if (section == "net") {
+-      if (key != "port") return fail(key, "unknown key in [net]");
+-      if (!parseInt(value, number)) return fail(key, "expected an integer");
+-      if (number < 1 || number > 65535) return fail(key, "must be in range 1..65535");
+-      parsed.port = number;
++      if (key == "port") {
++        if (!parseInt(value, number)) return fail(key, "expected an integer");
++        if (number < 1 || number > 65535) return fail(key, "must be in range 1..65535");
++        parsed.port = number;
++      } else if (key == "token_required") {
++        if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
++        parsed.tokenRequired = flag;
++      } else return fail(key, "unknown key in [net]");
+     } else if (section == "input") {
+       if (key != "enabled") return fail(key, "unknown key in [input]");
+       if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+diff --git a/pc/src/config.h b/pc/src/config.h
+index 7fb5a0f..93b7e61 100644
+--- a/pc/src/config.h
++++ b/pc/src/config.h
+@@ -12,6 +12,7 @@ struct Config {
+   bool applyMode = true;
+   int port = 27183;
+   bool inputEnabled = true;
++  bool tokenRequired = true;  // [net] token_required: authenticate the tablet with a pairing token
+ };
+ 
+ // Loads a validated INI file. Missing keys keep defaults; errors identify the offending key.
+diff --git a/pc/src/main.cpp b/pc/src/main.cpp
+index b49ba82..053c989 100644
+--- a/pc/src/main.cpp
++++ b/pc/src/main.cpp
+@@ -8,6 +8,7 @@
+ #include <system_error>
+ #include <thread>
+ #include "adb.h"
++#include "auth.h"
+ #include "capture.h"
+ #include "config.h"
+ #include "display_manager.h"
+@@ -67,6 +68,18 @@ int main(int argc, char** argv) {
+ 
+   Stats stats;
+   Server server(cfg.port, stats);
++  if (cfg.tokenRequired) {
++    std::string tokenError;
++    const std::string tokenHex = auth::loadOrCreateTokenHex(tokenError);
++    auth::Token token{};
++    if (tokenHex.empty() || !auth::parseTokenHex(tokenHex, token)) {
++      std::fprintf(stderr, "[auth] cannot load pairing token: %s\n", tokenError.c_str());
++      return 1;
++    }
++    server.setToken(token);
++  } else {
++    std::printf("[auth] WARNING: token_required = false; any local process can connect and inject input\n");
++  }
+   Encoder encoder;
+   std::atomic<int> streamWidth{cfg.width}, streamHeight{cfg.height};
+   std::atomic<bool> streamReady{false};
+diff --git a/pc/src/protocol.h b/pc/src/protocol.h
+index d58e0b6..167cdb9 100644
+--- a/pc/src/protocol.h
++++ b/pc/src/protocol.h
+@@ -8,6 +8,8 @@ namespace proto {
+ 
+ constexpr uint16_t kMagic = 0x5544;
+ constexpr size_t kHeaderSize = 16;
++constexpr size_t kHelloSize = 7;         // u16 width, u16 height, u16 refresh_hz, u8 codec_mask
++constexpr size_t kHelloTokenSize = 16;   // optional pairing token appended to HELLO
+ 
+ enum Type : uint8_t {
+   HELLO = 0x01, CONFIG = 0x02, VIDEO = 0x03,
+diff --git a/pc/src/server.cpp b/pc/src/server.cpp
+index cece4fd..87dba0a 100644
+--- a/pc/src/server.cpp
++++ b/pc/src/server.cpp
+@@ -8,6 +8,8 @@
+ #include <cmath>
+ #include <vector>
+ 
++static_assert(auth::kTokenBytes == proto::kHelloTokenSize, "token size must match the wire format");
++
+ static uint64_t nowUs() {
+   using namespace std::chrono;
+   return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+@@ -222,12 +224,21 @@ void Server::acceptLoop() {
+     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
+     if (!recvAll(c, hb, sizeof hb)) { closeClient(c); continue; }
+     std::memcpy(&h, hb, sizeof h);
+-    if (h.magic != proto::kMagic || h.type != proto::HELLO || h.length != 7) {
++    const bool helloHasToken = h.length == proto::kHelloSize + proto::kHelloTokenSize;
++    if (h.magic != proto::kMagic || h.type != proto::HELLO ||
++        (h.length != proto::kHelloSize && !helloHasToken)) {
+       closeClient(c);
+       continue;
+     }
+     std::vector<uint8_t> hello(h.length);
+     if (!recvAll(c, hello.data(), h.length)) { closeClient(c); continue; }
++    if (tokenRequired_ &&
++        (!helloHasToken || !auth::tokensEqual(hello.data() + proto::kHelloSize, token_.data()))) {
++      std::printf("[net] rejected client: missing or wrong pairing token "
++                  "(start the tablet app through run.ps1 / launch.bat)\n");
++      closeClient(c);
++      continue;
++    }
+     uint16_t screenWidth, screenHeight, refreshHz;
+     std::memcpy(&screenWidth, hello.data(), 2);
+     std::memcpy(&screenHeight, hello.data() + 2, 2);
+diff --git a/pc/src/server.h b/pc/src/server.h
+index f2a7b73..8cd4dfe 100644
+--- a/pc/src/server.h
++++ b/pc/src/server.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <array>
+ #include <atomic>
+ #include <condition_variable>
+ #include <cstdint>
+@@ -7,6 +8,7 @@
+ #include <mutex>
+ #include <thread>
+ #include <vector>
++#include "auth.h"
+ #include "protocol.h"
+ 
+ struct Stats {
+@@ -26,6 +28,10 @@ class Server {
+   Server(int port, Stats& stats) : port_(port), stats_(stats) {}
+   ~Server() { stop(); }
+ 
++  // Require clients to present this pairing token in HELLO. Call before start(). Without it any
++  // local process can connect and inject input, so main() always sets one unless disabled in config.
++  void setToken(const auth::Token& token) { token_ = token; tokenRequired_ = true; }
++
+   bool start();
+   void stop();
+ 
+@@ -53,6 +59,8 @@ class Server {
+ 
+   int port_;
+   Stats& stats_;
++  auth::Token token_{};
++  bool tokenRequired_ = false;
+   TouchHandler touch_;
+   ScrollHandler scroll_;
+   KeyHandler key_;
+diff --git a/pc/tests/config_validation.cpp b/pc/tests/config_validation.cpp
+index f82c361..85b416d 100644
+--- a/pc/tests/config_validation.cpp
++++ b/pc/tests/config_validation.cpp
+@@ -59,6 +59,24 @@ int main() {
+     std::filesystem::remove(path);
+     return 5;
+   }
++
++  {
++    std::ofstream file(path);
++    file << "[net]\ntoken_required=false\n";
++  }
++  if (!loadConfig(path.string(), config, error) || config.tokenRequired) {
++    std::filesystem::remove(path);
++    return 6;
++  }
++
++  {
++    std::ofstream file(path);
++    file << "[net]\ntoken_required=maybe\n";
++  }
++  if (loadConfig(path.string(), config, error) || error.find("token_required") == std::string::npos) {
++    std::filesystem::remove(path);
++    return 7;
++  }
+   std::filesystem::remove(path);
+   return 0;
+ }
+diff --git a/pc/tests/server_auth.cpp b/pc/tests/server_auth.cpp
+new file mode 100644
+index 0000000..558791e
+--- /dev/null
++++ b/pc/tests/server_auth.cpp
+@@ -0,0 +1,115 @@
++// Verifies the pairing-token check in HELLO: wrong/missing token is rejected before the client is
++// marked ready; the right token is accepted.
++#include "server.h"
++#include <winsock2.h>
++#include <atomic>
++#include <chrono>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++static int availablePort() {
++  SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++  if (probe == INVALID_SOCKET) return 0;
++  sockaddr_in address{};
++  address.sin_family = AF_INET;
++  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  address.sin_port = 0;
++  int port = 0;
++  if (bind(probe, (sockaddr*)&address, sizeof address) == 0) {
++    int size = sizeof address;
++    if (getsockname(probe, (sockaddr*)&address, &size) == 0) port = ntohs(address.sin_port);
++  }
++  closesocket(probe);
++  return port;
++}
++
++static SOCKET dial(int port) {
++  SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++  if (s == INVALID_SOCKET) return INVALID_SOCKET;
++  sockaddr_in target{};
++  target.sin_family = AF_INET;
++  target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  target.sin_port = htons((u_short)port);
++  if (connect(s, (sockaddr*)&target, sizeof target)) {
++    closesocket(s);
++    return INVALID_SOCKET;
++  }
++  DWORD receiveTimeout = 250;
++  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&receiveTimeout, sizeof receiveTimeout);
++  return s;
++}
++
++static bool sendHello(SOCKET s, const uint8_t* token /* may be null */) {
++  std::vector<uint8_t> payload = {0x80, 0x07, 0x38, 0x04, 60, 0, 1};
++  if (token) payload.insert(payload.end(), token, token + proto::kHelloTokenSize);
++  auto frame = proto::makeFrame(proto::HELLO, 0, 0, payload.data(), (uint32_t)payload.size());
++  size_t sent = 0;
++  while (sent < frame.size()) {
++    int n = send(s, (const char*)frame.data() + sent, (int)(frame.size() - sent), 0);
++    if (n <= 0) return false;
++    sent += (size_t)n;
++  }
++  return true;
++}
++
++// True if the server closes the connection within `ms`.
++static bool closedByServer(SOCKET s, int ms) {
++  char bytes[1024];
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
++  while (std::chrono::steady_clock::now() < deadline) {
++    const int n = recv(s, bytes, sizeof bytes, 0);
++    if (n == 0) return true;
++    if (n == SOCKET_ERROR && WSAGetLastError() != WSAETIMEDOUT) return true;
++  }
++  return false;
++}
++
++int main() {
++  WSADATA wsa{};
++  if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 1;
++  const int port = availablePort();
++  if (!port) { WSACleanup(); return 2; }
++
++  auth::Token token{};
++  for (size_t i = 0; i < token.size(); ++i) token[i] = (uint8_t)(i + 1);
++  auth::Token wrong = token;
++  wrong[15] ^= 0x01;
++
++  Stats stats;
++  Server server(port, stats);
++  std::atomic<int> readyCount{0};
++  server.makeConfig = [] { return std::vector<uint8_t>(13, 0); };
++  server.onClientReady = [&] { ++readyCount; };
++  server.setToken(token);
++  if (!server.start()) { WSACleanup(); return 3; }
++
++  int result = 0;
++  auto fail = [&](int code) { if (!result) result = code; };
++
++  // 1. HELLO without a token (old app / foreign process) is rejected.
++  if (SOCKET s = dial(port); s != INVALID_SOCKET) {
++    if (!sendHello(s, nullptr) || !closedByServer(s, 1500) || readyCount != 0) fail(10);
++    closesocket(s);
++  } else fail(4);
++
++  // 2. HELLO with a wrong token is rejected.
++  if (SOCKET s = dial(port); s != INVALID_SOCKET) {
++    if (!sendHello(s, wrong.data()) || !closedByServer(s, 1500) || readyCount != 0) fail(11);
++    closesocket(s);
++  } else fail(5);
++
++  // 3. HELLO with the right token is accepted.
++  if (SOCKET s = dial(port); s != INVALID_SOCKET) {
++    if (!sendHello(s, token.data())) fail(12);
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
++    while (readyCount == 0 && std::chrono::steady_clock::now() < deadline)
++      std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    if (readyCount != 1) fail(13);
++    closesocket(s);
++  } else fail(6);
++
++  server.stop();
++  WSACleanup();
++  return result;
++}
+diff --git a/scripts/common.ps1 b/scripts/common.ps1
+index e9c8b93..1f9f34b 100644
+--- a/scripts/common.ps1
++++ b/scripts/common.ps1
+@@ -97,3 +97,43 @@ function Invoke-AdbSessionCleanup {
+     }
+   }
+ }
++
++# Pairing token shared with usb-display.exe (see pc/src/auth.h). Stored per Windows user in
++# %LOCALAPPDATA%\usb-display\token as 32 hex digits; created here if the streamer has not yet.
++function Get-UsbDisplayToken {
++  if (-not $env:LOCALAPPDATA) { throw "LOCALAPPDATA is not set; cannot locate the pairing token." }
++  $directory = Join-Path $env:LOCALAPPDATA "usb-display"
++  $path = Join-Path $directory "token"
++
++  $readValid = {
++    if (Test-Path -LiteralPath $path -PathType Leaf) {
++      $text = [IO.File]::ReadAllText($path).Trim()
++      if ($text -match '^[0-9a-fA-F]{32}$') { return $text.ToLowerInvariant() }
++    }
++    return $null
++  }
++
++  $existing = & $readValid
++  if ($existing) { return $existing }
++
++  New-Item -ItemType Directory -Force -Path $directory | Out-Null
++  if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }  # malformed
++
++  $bytes = New-Object byte[] 16
++  $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
++  try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
++  $token = (($bytes | ForEach-Object { $_.ToString("x2") }) -join "")
++  try {
++    $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
++    try {
++      $data = [Text.Encoding]::ASCII.GetBytes($token)
++      $stream.Write($data, 0, $data.Length)
++    } finally { $stream.Dispose() }
++    return $token
++  } catch [IO.IOException] {
++    # The streamer created it first; use theirs.
++    $existing = & $readValid
++    if ($existing) { return $existing }
++    throw
++  }
++}
+diff --git a/scripts/install-and-run.ps1 b/scripts/install-and-run.ps1
+index 94f3cce..f4b99c2 100644
+--- a/scripts/install-and-run.ps1
++++ b/scripts/install-and-run.ps1
+@@ -109,7 +109,8 @@ try {
+     if ($LASTEXITCODE -ne 0) { throw "ADB could not install the APK (exit code $LASTEXITCODE)." }
+   }
+ 
+-  & $adbPath -s $device.Serial shell am start -n "com.example.usbdisplay/.MainActivity" --ei port $Port
++  $token = Get-UsbDisplayToken
++  & $adbPath -s $device.Serial shell am start -n "com.example.usbdisplay/.MainActivity" --ei port $Port --es token $token
+   if ($LASTEXITCODE -ne 0) { throw "Could not launch the USB Display app on the tablet." }
+ 
+   Write-Host "Starting streamer with config: $streamerConfig"
+diff --git a/scripts/run.ps1 b/scripts/run.ps1
+index 8712a28..3469b19 100644
+--- a/scripts/run.ps1
++++ b/scripts/run.ps1
+@@ -51,7 +51,8 @@ try {
+   if ($LASTEXITCODE -eq 0 -and $appPath) {
+     & $adbPath -s $device.Serial shell am force-stop com.example.usbdisplay
+     if ($LASTEXITCODE -ne 0) { throw "Could not stop the existing USB Display app." }
+-    & $adbPath -s $device.Serial shell am start -n "com.example.usbdisplay/.MainActivity" --ei port $port
++    $token = Get-UsbDisplayToken
++    & $adbPath -s $device.Serial shell am start -n "com.example.usbdisplay/.MainActivity" --ei port $port --es token $token
+     if ($LASTEXITCODE -ne 0) { throw "Could not launch the USB Display app on the tablet." }
+   } else {
+     Write-Warning "USB Display app is not installed; install and open it on the tablet."
+-- 
+2.43.0
+

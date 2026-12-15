@@ -1,0 +1,111 @@
+From 4e9b0f0dcded8ae509eeecc86feff63cd1611ead Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 00:31:46 -0600
+Subject: [PATCH 4/5] colour: signal and use BT.709 limited range end to end
+
+The BGRA->NV12 video processor had no colour space configured and the encoder
+wrote no colour metadata, so the RGB->YCbCr matrix and range were driver
+defaults and the decoder had to guess (BT.601 on some devices -> washed-out or
+shifted colours).
+
+- PC: set stream/output colour spaces on the video processor (RGB full
+  G2.2 P709 -> YCbCr studio G2.2 P709) via ID3D11VideoContext1, and set
+  primaries/trc/matrix/range on the FFmpeg codec context so NVENC writes the VUI.
+- Android: set KEY_COLOR_STANDARD/RANGE/TRANSFER on the decoder format.
+- docs/protocol.md documents the video colour format.
+
+Not compiled or run: Windows- and Android-specific code.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FPu38Ek3Hg9vyt8DBtGdWJ
+---
+ .../com/example/usbdisplay/VideoDecoder.kt    |  7 ++++++
+ docs/protocol.md                              |  6 +++++
+ pc/src/encoder.cpp                            | 22 +++++++++++++++++++
+ 3 files changed, 35 insertions(+)
+
+diff --git a/android/app/src/main/java/com/example/usbdisplay/VideoDecoder.kt b/android/app/src/main/java/com/example/usbdisplay/VideoDecoder.kt
+index 8f1c38a..39a482e 100644
+--- a/android/app/src/main/java/com/example/usbdisplay/VideoDecoder.kt
++++ b/android/app/src/main/java/com/example/usbdisplay/VideoDecoder.kt
+@@ -49,6 +49,13 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
+             MediaFormat.KEY_MAX_INPUT_SIZE,
+             (c.width.toLong() * c.height * 2).coerceIn(2L * 1024 * 1024, Protocol.MAX_PAYLOAD.toLong()).toInt()
+         )
++        if (Build.VERSION.SDK_INT >= 24) {
++            // The PC encodes SDR BT.709, limited range (see docs/protocol.md). The bitstream VUI
++            // carries this too; these keys make the surface path agree on decoders that honour them.
++            fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
++            fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
++            fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
++        }
+         if (Build.VERSION.SDK_INT >= 23) {
+             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)           // real-time
+             fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, c.fps.coerceAtLeast(1))
+diff --git a/docs/protocol.md b/docs/protocol.md
+index ba85b97..1a3bf71 100644
+--- a/docs/protocol.md
++++ b/docs/protocol.md
+@@ -82,6 +82,12 @@ Dimensions are limited to 256x256.
+    waiting/reconnecting status. Android requests IDR after decoder/surface reset, malformed video,
+    or a prolonged output stall.
+ 
++## Video colour format
++
++VIDEO payloads are SDR, BT.709 primaries/transfer/matrix, limited (studio) range YCbCr 4:2:0, and the
++bitstream VUI says so. The tablet decoder is also configured for BT.709 limited range. HDR and
++full-range output are not supported.
++
+ ## Latency rules
+ 
+ - Zero B-frames, no lookahead, infinite GOP with on-demand IDR (REQ_IDR) or periodic intra refresh.
+diff --git a/pc/src/encoder.cpp b/pc/src/encoder.cpp
+index e8fc81e..9efe3c7 100644
+--- a/pc/src/encoder.cpp
++++ b/pc/src/encoder.cpp
+@@ -1,6 +1,9 @@
+ #include "encoder.h"
+ 
+ 
++#include <d3d11_1.h>
++#include <dxgicommon.h>
++
+ extern "C" {
+ #include <libavcodec/avcodec.h>
+ #include <libavutil/hwcontext.h>
+@@ -110,6 +113,20 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
+     return false;
+   }
+ 
++  // Tell the video processor what the colours mean, otherwise the RGB->YCbCr matrix and range are
++  // driver defaults (often BT.601). We produce SDR BT.709, limited ("studio") range, and say so in
++  // the bitstream below so the tablet decodes with the same matrix. Optional: needs
++  // ID3D11VideoContext1 (Windows 8.1+); without it we keep the previous behaviour.
++  Microsoft::WRL::ComPtr<ID3D11VideoContext1> videoContext1;
++  if (SUCCEEDED(videoContext_.As(&videoContext1))) {
++    videoContext1->VideoProcessorSetStreamColorSpace1(
++        processor_.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
++    videoContext1->VideoProcessorSetOutputColorSpace1(
++        processor_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
++  } else {
++    std::fprintf(stderr, "[encoder] ID3D11VideoContext1 unavailable; colour space left at driver default\n");
++  }
++
+   cc_ = avcodec_alloc_context3(codec);
+   if (!cc_) {
+     std::fprintf(stderr, "NVENC context allocation failed\n");
+@@ -127,6 +144,11 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
+   cc_->max_b_frames = 0;
+   cc_->gop_size = 1 << 20;  // effectively infinite; IDR on demand
+   cc_->flags |= AV_CODEC_FLAG_LOW_DELAY;
++  // Signal BT.709 / limited range in the VUI (matches the video processor setup above).
++  cc_->color_primaries = AVCOL_PRI_BT709;
++  cc_->color_trc = AVCOL_TRC_BT709;
++  cc_->colorspace = AVCOL_SPC_BT709;
++  cc_->color_range = AVCOL_RANGE_MPEG;
+   // GLOBAL_HEADER is deliberately NOT set: NVENC then repeats SPS/PPS(/VPS) in-band on every IDR,
+   // which is what the Android decoder needs after a mid-stream (re)connect.
+ 
+-- 
+2.43.0
+
