@@ -220,6 +220,17 @@ android/                      # Kotlin viewer (MediaCodec, SurfaceView)
 
 ---
 
+### 🐼 About Obinyx Labs
+
+This project is developed and maintained by **[Obinyx Labs](https://obinyxlabs.com)** — an independent solo studio building purposeful automation tools, security utilities, and interactive software.
+
+*Engineered with a purpose.*
+
+* 🌐 **Website:** [obinyxlabs.com](https://obinyxlabs.com)
+* 📫 **Contact:** [contact@obinyxlabs.com](mailto:contact@obinyxlabs.com)
+
+---
+
 ## 📄 License
 
 See [`LICENSE`](License.md). If you distribute builds, note that they bundle FFmpeg libraries, which carry their own license terms.
