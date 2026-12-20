@@ -300,15 +300,22 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             val connected = state == "Connected"
             val nowNs = System.nanoTime()
             val lastFrame = decoder.lastOutputNs.takeIf { it != 0L } ?: decoderStartNs
-            // A still desktop sends no video, so silence alone is not a stall. Ask for a keyframe
-            // only if nothing was ever shown, or video arrived after the last picture.
+            // Silence is normal for an unchanged desktop; restart only if video input stops
+            // producing output. Before the first input arrives, just ask for a keyframe.
             val lastInput = decoder.lastInputNs
             val stalled = decoder.lastOutputNs == 0L ||
-                (lastInput > decoder.lastOutputNs && nowNs - lastInput > 1_000_000_000L)
+                (lastInput > decoder.lastOutputNs && nowNs - decoder.lastOutputNs > 1_000_000_000L)
             if (connected && stalled && lastFrame != 0L && nowNs - lastFrame > 1_000_000_000L &&
                 nowNs - lastStallRequest > 1_000_000_000L) {
                 lastStallRequest = nowNs
-                conn.requestIdr()
+                if (lastInput == 0L) {
+                    conn.requestIdr()
+                } else {
+                    decoderStartNs = nowNs
+                    submitDecoder {
+                        if (activityResumed) decoder.recover()
+                    }
+                }
             }
             overlay.visibility = if (statsVisible || !connected) View.VISIBLE else View.GONE
             overlay.text = buildString {

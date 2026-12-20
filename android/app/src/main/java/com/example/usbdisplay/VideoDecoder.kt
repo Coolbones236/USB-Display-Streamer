@@ -38,11 +38,17 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
     }
 
     @Synchronized
+    fun recover() {
+        restart()
+    }
+
+    @Synchronized
     private fun restart() {
         release()
         val c = cfg ?: return
         val s = surface ?: return
         lastOutputNs = 0L
+        lastInputNs = 0L
         val mime = if (c.hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val fmt = MediaFormat.createVideoFormat(mime, c.width, c.height)
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, c.fps)
