@@ -86,9 +86,48 @@ static bool safeSerial(const std::string& serial) {
       "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-") == std::string::npos;
 }
 
+static bool fileExists(const std::string& path) {
+  if (path.empty()) return false;
+  const DWORD attrs = GetFileAttributesA(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static std::string getEnvString(const char* name) {
+  char buf[MAX_PATH * 4]{};
+  const DWORD len = GetEnvironmentVariableA(name, buf, sizeof(buf));
+  if (len == 0 || len >= sizeof(buf)) return {};
+  return std::string(buf, len);
+}
+
+static std::string resolveAdbExecutable() {
+  char found[MAX_PATH * 4]{};
+  if (SearchPathA(nullptr, "adb.exe", nullptr, sizeof(found), found, nullptr) > 0) {
+    return std::string(found);
+  }
+  std::vector<std::string> sdkRoots;
+  if (auto v = getEnvString("ANDROID_HOME"); !v.empty()) sdkRoots.push_back(std::move(v));
+  if (auto v = getEnvString("ANDROID_SDK_ROOT"); !v.empty()) sdkRoots.push_back(std::move(v));
+  if (auto v = getEnvString("LOCALAPPDATA"); !v.empty()) sdkRoots.push_back(v + "\\Android\\Sdk");
+  for (const auto& root : sdkRoots) {
+    const std::string candidate = root + "\\platform-tools\\adb.exe";
+    if (fileExists(candidate)) return candidate;
+  }
+  return {};
+}
+
+static std::string quoteArg(const std::string& arg) {
+  std::string out = "\"";
+  for (char c : arg) {
+    if (c == '"') out += '\\';
+    out += c;
+  }
+  out += '"';
+  return out;
+}
+
 const char* describe(State s) {
   switch (s) {
-    case State::NoAdb: return "adb not found on PATH";
+    case State::NoAdb: return "adb not found (check PATH or ANDROID_HOME)";
     case State::NoDevice: return "no device (check cable / USB debugging)";
     case State::Unauthorized: return "tablet unauthorized (accept the prompt)";
     case State::Offline: return "device offline (replug cable)";
@@ -100,8 +139,10 @@ const char* describe(State s) {
 
 State deviceState(const std::string& requestedSerial, std::string& activeSerial) {
   activeSerial.clear();
+  const std::string adbExe = resolveAdbExecutable();
+  if (adbExe.empty()) return State::NoAdb;
   std::string out;
-  if (!run("adb devices", out)) return State::NoAdb;
+  if (!run(quoteArg(adbExe) + " devices", out)) return State::NoAdb;
   if (out.find("is not recognized") != std::string::npos) return State::NoAdb;
   std::istringstream is(out);
   std::string line;
@@ -130,8 +171,11 @@ State deviceState(const std::string& requestedSerial, std::string& activeSerial)
 
 bool ensureReverse(int port, const std::string& serial) {
   if (port < 1 || port > 65535 || !safeSerial(serial)) return false;
+  const std::string adbExe = resolveAdbExecutable();
+  if (adbExe.empty()) return false;
   std::string out, p = std::to_string(port);
-  if (!run("adb -s \"" + serial + "\" reverse tcp:" + p + " tcp:" + p, out)) return false;
+  if (!run(quoteArg(adbExe) + " -s " + quoteArg(serial) + " reverse tcp:" + p + " tcp:" + p, out))
+    return false;
   return out.find("error") == std::string::npos;
 }
 

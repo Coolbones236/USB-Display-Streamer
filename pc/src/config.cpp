@@ -53,7 +53,8 @@ bool loadConfig(const std::string& path, Config& cfg, std::string& error) {
     if (line.front() == '[') {
       if (line.back() != ']') return fail(line, "malformed section header");
       section = trim(line.substr(1, line.size() - 2));
-      if (section != "video" && section != "display" && section != "net" && section != "input")
+      if (section != "video" && section != "display" && section != "net" &&
+          section != "input" && section != "audio")
         return fail("[" + section + "]", "unknown section");
       continue;
     }
@@ -83,22 +84,45 @@ bool loadConfig(const std::string& path, Config& cfg, std::string& error) {
         if (value == "h264") parsed.hevc = false;
         else if (value == "hevc" || value == "h265") parsed.hevc = true;
         else return fail(key, "must be h264 or hevc");
+      } else if (key == "encoder") {
+        if (value == "auto" || value == "nvenc" || value == "amf" || value == "qsv" ||
+            value == "mf" || value == "software" || value == "x264") {
+          parsed.encoder = (value == "x264") ? "software" : value;
+        } else {
+          return fail(key, "must be auto, nvenc, amf, qsv, mf, or software");
+        }
       } else return fail(key, "unknown key in [video]");
     } else if (section == "display") {
       if (key == "monitor_match" || key == "display_name") parsed.monitorMatch = value;
       else if (key == "apply_mode") {
         if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
         parsed.applyMode = flag;
+      } else if (key == "display_hz") {
+        if (!parseInt(value, number)) return fail(key, "expected an integer");
+        if (number < 24 || number > 360) return fail(key, "must be in range 24..360");
+        parsed.displayHz = number;
       } else return fail(key, "unknown key in [display]");
     } else if (section == "net") {
-      if (key != "port") return fail(key, "unknown key in [net]");
-      if (!parseInt(value, number)) return fail(key, "expected an integer");
-      if (number < 1 || number > 65535) return fail(key, "must be in range 1..65535");
-      parsed.port = number;
+      if (key == "port") {
+        if (!parseInt(value, number)) return fail(key, "expected an integer");
+        if (number < 1 || number > 65535) return fail(key, "must be in range 1..65535");
+        parsed.port = number;
+      } else if (key == "bind_address") {
+        if (value.empty() || value.find_first_of(" \t\r\n") != std::string::npos)
+          return fail(key, "expected an IPv4 address (e.g. 127.0.0.1 or 0.0.0.0)");
+        parsed.bindAddress = value;
+      } else if (key == "token_required") {
+        if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+        parsed.tokenRequired = flag;
+      } else return fail(key, "unknown key in [net]");
     } else if (section == "input") {
       if (key != "enabled") return fail(key, "unknown key in [input]");
       if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
       parsed.inputEnabled = flag;
+    } else if (section == "audio") {
+      if (key != "enabled") return fail(key, "unknown key in [audio]");
+      if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+      parsed.audioEnabled = flag;
     } else {
       return fail(key, "key must be inside a supported section");
     }

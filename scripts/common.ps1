@@ -1,3 +1,9 @@
+$script:UsbDisplayAppId = "com.obinyxlabs.usbdisplay"
+
+function Get-UsbDisplayAppId {
+  return $script:UsbDisplayAppId
+}
+
 function Get-IniValue {
   param(
     [Parameter(Mandatory)][string]$Path,
@@ -18,6 +24,80 @@ function Get-IniValue {
     }
   }
   return $Default
+}
+
+function Resolve-StreamerExecutable {
+  param(
+    [Parameter(Mandatory)][string]$RootPath,
+    [string]$Executable = ""
+  )
+
+  if ($Executable) {
+    if (-not [IO.Path]::IsPathRooted($Executable)) {
+      $Executable = Join-Path $RootPath $Executable
+    }
+    if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
+      throw "Streamer not found: $Executable. Build it first or pass -Executable."
+    }
+    return (Resolve-Path -LiteralPath $Executable).Path
+  }
+
+  $packagedExecutable = Join-Path $RootPath "usb-display.exe"
+  $buildExecutable = Join-Path $RootPath "pc\build\Release\usb-display.exe"
+  $candidate = if (Test-Path -LiteralPath $buildExecutable -PathType Leaf) {
+    $buildExecutable
+  } elseif (Test-Path -LiteralPath $packagedExecutable -PathType Leaf) {
+    $packagedExecutable
+  } else {
+    $packagedExecutable
+  }
+
+  if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+    throw "Streamer not found (checked $buildExecutable and $packagedExecutable). Build it first or pass -Executable."
+  }
+  return (Resolve-Path -LiteralPath $candidate).Path
+}
+
+function New-PortOverrideConfig {
+  param(
+    [Parameter(Mandatory)][string]$ConfigPath,
+    [Parameter(Mandatory)][int]$Port
+  )
+
+  $configLines = [IO.File]::ReadAllLines($ConfigPath)
+  $updatedLines = New-Object 'System.Collections.Generic.List[string]'
+  $inNetSection = $false
+  $netSectionFound = $false
+  $portUpdated = $false
+  foreach ($line in $configLines) {
+    if ($line.Trim() -match '^\[([^\]]+)\]') {
+      if ($inNetSection -and -not $portUpdated) {
+        $updatedLines.Add("port = $Port")
+        $portUpdated = $true
+      }
+      $inNetSection = $Matches[1] -eq "net"
+      if ($inNetSection) { $netSectionFound = $true }
+    }
+    if ($inNetSection -and $line -match '^\s*port\s*=') {
+      $prefix = [regex]::Match($line, '^\s*port\s*=\s*').Value
+      $suffix = [regex]::Match($line, '[;#].*$').Value
+      $line = if ($suffix) { "$prefix$Port $suffix" } else { "$prefix$Port" }
+      $portUpdated = $true
+    }
+    $updatedLines.Add($line)
+  }
+  if ($inNetSection -and -not $portUpdated) {
+    $updatedLines.Add("port = $Port")
+    $portUpdated = $true
+  }
+  if (-not $netSectionFound) {
+    $updatedLines.Add("")
+    $updatedLines.Add("[net]")
+    $updatedLines.Add("port = $Port")
+  }
+  $tempPath = Join-Path ([IO.Path]::GetTempPath()) ("usb-display-config-" + [guid]::NewGuid().ToString("N") + ".ini")
+  [IO.File]::WriteAllLines($tempPath, $updatedLines, [System.Text.UTF8Encoding]::new($false))
+  return $tempPath
 }
 
 function Resolve-AdbPath {
@@ -77,6 +157,47 @@ function Get-AdbDevice {
   return $connected[0]
 }
 
+function Get-PairingTokenPath {
+  if (-not $env:LOCALAPPDATA) {
+    throw "LOCALAPPDATA is not set; cannot resolve pairing token path."
+  }
+  return (Join-Path $env:LOCALAPPDATA "usb-display\token")
+}
+
+function Get-OrCreatePairingToken {
+  param(
+    [string]$TokenPath = ""
+  )
+
+  if (-not $TokenPath) { $TokenPath = Get-PairingTokenPath }
+
+  if (Test-Path -LiteralPath $TokenPath -PathType Leaf) {
+    $existing = (Get-Content -LiteralPath $TokenPath -Raw -ErrorAction SilentlyContinue)
+    if ($existing) {
+      $trimmed = $existing.Trim()
+      if ($trimmed -match '^[0-9a-fA-F]{32}$') {
+        return $trimmed.ToLowerInvariant()
+      }
+    }
+  }
+
+  $dir = Split-Path -Parent $TokenPath
+  if ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  }
+
+  $bytes = New-Object byte[] 16
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  try {
+    $rng.GetBytes($bytes)
+  } finally {
+    $rng.Dispose()
+  }
+  $hex = ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+  [IO.File]::WriteAllText($TokenPath, "$hex`n", [System.Text.UTF8Encoding]::new($false))
+  return $hex
+}
+
 function Invoke-AdbSessionCleanup {
   param(
     [Parameter(Mandatory)][string]$AdbPath,
@@ -91,7 +212,8 @@ function Invoke-AdbSessionCleanup {
   }
 
   if ($ForceStopApp) {
-    & $AdbPath -s $Serial shell am force-stop com.example.usbdisplay | Out-Null
+    $appId = Get-UsbDisplayAppId
+    & $AdbPath -s $Serial shell am force-stop $appId | Out-Null
     if ($LASTEXITCODE -ne 0) {
       Write-Warning "Could not stop the USB Display app on the tablet."
     }

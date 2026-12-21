@@ -18,7 +18,7 @@ forwards to the PC. All integers are **little-endian**.
 
 | Type | Name   | Dir  | Payload |
 |-----:|--------|------|---------|
-| 0x01 | HELLO  | A→PC | `u16 width, u16 height, u16 refresh_hz, u8 codec_mask` (bit0 H.264, bit1 HEVC) |
+| 0x01 | HELLO  | A→PC | `u16 width, u16 height, u16 refresh_hz, u8 codec_mask` (bit0 H.264, bit1 HEVC), optional `u8 token[16]` |
 | 0x02 | CONFIG | PC→A | `u8 codec (0=H264,1=HEVC), u16 width, u16 height, u16 fps, u32 bitrate_kbps, u16 port` |
 | 0x03 | VIDEO  | PC→A | Annex-B NAL units. flags: bit0 = keyframe, bit1 = contains SPS/PPS/VPS |
 | 0x04 | PING   | both | `u64 echo_token` (sender's pts_us) |
@@ -29,6 +29,7 @@ forwards to the PC. All integers are **little-endian**.
 | 0x12 | KEY    | A→PC | `u8 kind, u16 code, u8 down` (kind: 0 virtual key, 1 UTF-16 code unit) |
 | 0x14 | TOUCH_EXT | A→PC | `u8 count` then `count` x 24-byte touch/pen events |
 | 0x20 | CURSOR | PC→A | normalized position, visibility, hotspot, and optional RGBA cursor bitmap |
+| 0x21 | AUDIO  | PC→A | `u32 sample_rate, u8 channels (1|2), u8 bits_per_sample (16)` then signed PCM16LE samples |
 
 ## Legacy touch event (16 bytes)
 
@@ -71,9 +72,12 @@ Dimensions are limited to 256x256.
 ## Session flow
 
 1. Android connects to the configured port and sends HELLO. Its codec mask advertises H.264 and/or
-   HEVC only when a matching MediaCodec decoder is available. The PC rejects a connection if the
-   configured codec is not advertised. Until capture and the configured NVENC encoder are ready,
-   the PC closes early connections; Android's retry loop reconnects once streaming is available.
+   HEVC only when a matching MediaCodec decoder is available. When `[net] token_required` is enabled
+   (default), HELLO must include the 16-byte pairing token (`23` bytes total) matching the PC's
+   per-user token at `%LOCALAPPDATA%\usb-display\token`; missing or mismatched tokens are rejected.
+   The PC also rejects a connection if the configured codec is not advertised. Until capture and the
+   configured NVENC encoder are ready, the PC closes early connections; Android's retry loop
+   reconnects once streaming is available.
 2. PC replies CONFIG, including the listener port, then forces an IDR keyframe with parameter sets
    and sends cursor updates. A requested IDR uses the most recently captured desktop image even if
    the desktop has remained static.

@@ -1,4 +1,4 @@
-package com.example.usbdisplay
+package com.obinyxlabs.usbdisplay
 
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -11,15 +11,21 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Connects to the PC through the `adb reverse` tunnel (127.0.0.1:port on the tablet) and keeps
+ * Connects to the PC over `adb reverse` (127.0.0.1:port) or an optional LAN IP and keeps
  * retrying every second, so unplugging/replugging the cable or restarting the PC service just works.
  */
-class Connection(private val port: Int, private val listener: Listener) {
+class Connection(
+    @Volatile private var host: String,
+    @Volatile private var port: Int,
+    @Volatile private var token: ByteArray?,
+    private val listener: Listener,
+) {
 
     interface Listener {
         fun onState(text: String)
         fun onConfig(cfg: StreamConfig)
         fun onVideo(data: ByteArray, key: Boolean)
+        fun onAudio(chunk: AudioChunk)
         fun onCursor(cursor: CursorUpdate)
         fun onRtt(ms: Double)
         fun onDisconnected()
@@ -29,11 +35,21 @@ class Connection(private val port: Int, private val listener: Listener) {
     @Volatile private var out: BufferedOutputStream? = null
     @Volatile private var socket: Socket? = null
     @Volatile private var hasConnectedOnce = false
+    @Volatile private var consecutiveRejections = 0
     private var thread: Thread? = null
     // Writes are funneled through one thread so the UI thread never blocks on the socket.
     @Volatile private var writer = Executors.newSingleThreadExecutor()
     private val lastIdrRequestUs = AtomicLong(0)
     val isRunning: Boolean get() = running
+    val currentHost: String get() = host
+    val currentPort: Int get() = port
+
+    fun updateEndpoint(newHost: String, newPort: Int, newToken: ByteArray?) {
+        host = newHost.ifBlank { "127.0.0.1" }
+        port = newPort
+        token = newToken?.copyOf()
+        consecutiveRejections = 0
+    }
 
     fun start(screenW: Int, screenH: Int, hz: Int) {
         if (running) return
@@ -63,25 +79,37 @@ class Connection(private val port: Int, private val listener: Listener) {
     private fun loop(screenW: Int, screenH: Int, hz: Int) {
         while (running) {
             val s = Socket()
+            val activeHost = host
+            val activePort = port
+            val activeToken = token
+            var receivedConfig = false
+            var tcpConnected = false
             try {
-                listener.onState(if (hasConnectedOnce) "Reconnecting..." else "Waiting for PC...")
+                listener.onState(waitingMessage())
                 socket = s
-                s.connect(InetSocketAddress("127.0.0.1", port), 1500)
+                s.connect(InetSocketAddress(activeHost, activePort), 1500)
+                tcpConnected = true
                 s.tcpNoDelay = true
                 val inp = BufferedInputStream(s.getInputStream(), 256 * 1024)
                 val o = BufferedOutputStream(s.getOutputStream())
                 out = o
                 Protocol.writeFrame(
                     o, Protocol.HELLO, 0, nowUs(),
-                    Protocol.helloPayload(screenW, screenH, hz, Protocol.supportedCodecMask())
+                    Protocol.helloPayload(screenW, screenH, hz, Protocol.supportedCodecMask(), activeToken)
                 )
                 lastIdrRequestUs.set(0)
-                hasConnectedOnce = true
-                listener.onState("Connected")
-                readLoop(inp, o)
+                receivedConfig = readLoop(inp, o, activePort)
+                if (receivedConfig) {
+                    consecutiveRejections = 0
+                }
             } catch (e: IOException) {
                 // connection refused (PC not running / tunnel missing), reset, EOF...
             } finally {
+                if (tcpConnected && !receivedConfig) {
+                    consecutiveRejections++
+                } else if (!tcpConnected) {
+                    consecutiveRejections = 0
+                }
                 if (socket === s) {
                     out = null
                     socket = null
@@ -90,28 +118,46 @@ class Connection(private val port: Int, private val listener: Listener) {
                 listener.onDisconnected()
             }
             if (!running) break
-            listener.onState(if (hasConnectedOnce) "Reconnecting..." else "Waiting for PC...")
+            listener.onState(waitingMessage())
             try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
         }
     }
 
-    private fun readLoop(inp: BufferedInputStream, o: BufferedOutputStream) {
+    private fun waitingMessage(): String = when {
+        consecutiveRejections >= 3 ->
+            "Waiting for PC... (rejected: relaunch via script for pairing token/codec)"
+        hasConnectedOnce -> "Reconnecting to $host:$port..."
+        host != "127.0.0.1" -> "Waiting for PC ($host:$port)..."
+        else -> "Waiting for PC..."
+    }
+
+    private fun readLoop(inp: BufferedInputStream, o: BufferedOutputStream, activePort: Int): Boolean {
         val scratch = ByteArray(Protocol.HEADER_SIZE)
         var buf = ByteArray(256 * 1024)
         var lastPing = 0L
+        var gotConfig = false
         while (running) {
-            val h = Protocol.readHeader(inp, scratch) ?: return
+            val h = Protocol.readHeader(inp, scratch) ?: return gotConfig
             if (h.length > buf.size) buf = ByteArray(h.length)
-            if (!Protocol.readFully(inp, buf, h.length)) return
+            if (!Protocol.readFully(inp, buf, h.length)) return gotConfig
             when (h.type) {
                 Protocol.CONFIG -> try {
                     val config = StreamConfig.parse(buf.copyOf(h.length))
-                    if (config.port != port) throw IOException("CONFIG port does not match connection")
+                    if (config.port != activePort) throw IOException("CONFIG port does not match connection")
+                    gotConfig = true
+                    hasConnectedOnce = true
+                    consecutiveRejections = 0
+                    listener.onState("Connected")
                     listener.onConfig(config)
                 } catch (e: IllegalArgumentException) {
                     throw IOException("invalid CONFIG packet", e)
                 }
                 Protocol.VIDEO -> listener.onVideo(buf.copyOf(h.length), (h.flags and Protocol.FLAG_KEY) != 0)
+                Protocol.AUDIO -> try {
+                    listener.onAudio(AudioChunk.parse(buf.copyOf(h.length)))
+                } catch (e: IllegalArgumentException) {
+                    throw IOException("invalid AUDIO packet", e)
+                }
                 Protocol.CURSOR -> try {
                     listener.onCursor(CursorUpdate.parse(h.flags, buf.copyOf(h.length)))
                 } catch (e: IllegalArgumentException) {
@@ -132,6 +178,7 @@ class Connection(private val port: Int, private val listener: Listener) {
                 synchronized(o) { Protocol.writeFrame(o, Protocol.PING, 0, t, p) }
             }
         }
+        return gotConfig
     }
 
     /** Asks the PC for a fresh keyframe (after decoder reset or dropped input). */

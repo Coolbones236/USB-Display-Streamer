@@ -5,8 +5,10 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
+#include "auth.h"
 #include "protocol.h"
 
 struct Stats {
@@ -28,6 +30,11 @@ class Server {
 
   bool start();
   void stop();
+  void setPort(int port) { port_ = port; }
+  int port() const { return port_; }
+  void setBindAddress(const std::string& addr) { bindAddress_ = addr.empty() ? "127.0.0.1" : addr; }
+  const std::string& bindAddress() const { return bindAddress_; }
+  void setAuthToken(const auth::Token& token, bool required);
   // Disconnect the current client (it reconnects and receives a fresh CONFIG).
   void dropClient();
 
@@ -43,6 +50,9 @@ class Server {
   bool hasClient() const { return stats_.connected; }
   // Queue an encoded video frame. Never blocks. Drops the oldest queued frames beyond the limit.
   void sendVideo(const uint8_t* data, size_t len, bool key, uint64_t ptsUs);
+  // Queue a PCM16LE audio chunk. Never blocks. Drops oldest audio chunks if congested.
+  void sendAudio(uint32_t sampleRate, uint8_t channels, const int16_t* samples,
+                 size_t sampleCount, uint64_t ptsUs);
   void sendCursor(int monitorX, int monitorY, int width, int height);
 
  private:
@@ -54,6 +64,7 @@ class Server {
   void enqueueCursor(std::vector<uint8_t>&& frame);
 
   int port_;
+  std::string bindAddress_ = "127.0.0.1";
   Stats& stats_;
   TouchHandler touch_;
   ScrollHandler scroll_;
@@ -67,8 +78,24 @@ class Server {
   std::mutex socketMu_;
   std::mutex mu_;
   std::condition_variable cv_;
-  struct Item { std::vector<uint8_t> bytes; bool droppable; };
+  enum class QueueKind : uint8_t { Control, Video, Audio };
+  struct Item { std::vector<uint8_t> bytes; QueueKind kind; };
   std::deque<Item> q_;
   std::atomic<bool> clientAlive_{false};
   std::atomic<uint64_t> clientGeneration_{0};
+
+  std::mutex authMu_;
+  auth::Token expectedToken_{};
+  bool tokenRequired_ = false;
+
+  void* cachedCursor_ = nullptr;
+  uint16_t cursorShapeWidth_ = 0;
+  uint16_t cursorShapeHeight_ = 0;
+  uint16_t cursorHotX_ = 0;
+  uint16_t cursorHotY_ = 0;
+  std::vector<uint8_t> cursorShape_;
+  int cursorLastX_ = -1;
+  int cursorLastY_ = -1;
+  bool cursorLastVisible_ = false;
+  uint64_t cursorPrevGeneration_ = 0;
 };

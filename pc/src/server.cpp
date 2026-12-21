@@ -87,10 +87,79 @@ static bool readCursorShape(HCURSOR cursor, uint16_t& width, uint16_t& height,
         } else rgba[i + 3] = 255;
       }
     }
+  } else if (icon.hbmMask && GetObject(icon.hbmMask, sizeof(bitmap), &bitmap) == sizeof(bitmap) &&
+             bitmap.bmWidth > 0 && bitmap.bmWidth <= 256 &&
+             bitmap.bmHeight >= 2 && (bitmap.bmHeight % 2) == 0 &&
+             (bitmap.bmHeight / 2) <= 256) {
+    // Monochrome/XOR cursor (e.g. Windows I-beam text cursor): top half is AND mask, bottom is XOR.
+    width = static_cast<uint16_t>(bitmap.bmWidth);
+    height = static_cast<uint16_t>(bitmap.bmHeight / 2);
+    hotX = std::min<uint16_t>(hotX, width - 1);
+    hotY = std::min<uint16_t>(hotY, height - 1);
+    struct MaskInfo {
+      BITMAPINFOHEADER header;
+      RGBQUAD colors[2];
+    } maskInfo{};
+    maskInfo.header.biSize = sizeof(BITMAPINFOHEADER);
+    maskInfo.header.biWidth = width;
+    maskInfo.header.biHeight = -(LONG)(height * 2);
+    maskInfo.header.biPlanes = 1;
+    maskInfo.header.biBitCount = 1;
+    maskInfo.header.biCompression = BI_RGB;
+    maskInfo.colors[1] = {255, 255, 255, 0};
+    const size_t stride = ((width + 31) / 32) * 4;
+    std::vector<uint8_t> masks(stride * height * 2);
+    HDC maskDc = GetDC(nullptr);
+    ok = maskDc && GetDIBits(maskDc, icon.hbmMask, 0, height * 2, masks.data(),
+                             reinterpret_cast<BITMAPINFO*>(&maskInfo), DIB_RGB_COLORS) == height * 2;
+    if (maskDc) ReleaseDC(nullptr, maskDc);
+    if (ok) {
+      rgba.assign((size_t)width * height * 4, 0);
+      std::vector<uint8_t> inverted((size_t)width * height, 0);
+      auto bit = [&](size_t row, size_t col) -> bool {
+        return (masks[row * stride + col / 8] & (0x80 >> (col % 8))) != 0;
+      };
+      for (size_t row = 0; row < height; ++row) {
+        for (size_t col = 0; col < width; ++col) {
+          const bool andBit = bit(row, col);
+          const bool xorBit = bit(row + height, col);
+          const size_t out = (row * width + col) * 4;
+          if (!andBit && !xorBit) {
+            rgba[out] = rgba[out + 1] = rgba[out + 2] = 0;
+            rgba[out + 3] = 255;
+          } else if (!andBit && xorBit) {
+            rgba[out] = rgba[out + 1] = rgba[out + 2] = 255;
+            rgba[out + 3] = 255;
+          } else if (andBit && xorBit) {
+            // Render inverted pixels dark with a subtle white outline (added below) for contrast.
+            rgba[out] = rgba[out + 1] = rgba[out + 2] = 24;
+            rgba[out + 3] = 255;
+            inverted[row * width + col] = 1;
+          }
+        }
+      }
+      // Add a 1px white outline around inverted pixels on transparent neighbors so I-beam is crisp
+      // on both dark and light backgrounds.
+      for (size_t row = 0; row < height; ++row) {
+        for (size_t col = 0; col < width; ++col) {
+          const size_t idx = row * width + col;
+          if (rgba[idx * 4 + 3] != 0) continue;
+          const bool touchesInverted =
+              (row > 0 && inverted[(row - 1) * width + col]) ||
+              (row + 1 < height && inverted[(row + 1) * width + col]) ||
+              (col > 0 && inverted[row * width + (col - 1)]) ||
+              (col + 1 < width && inverted[row * width + (col + 1)]);
+          if (touchesInverted) {
+            rgba[idx * 4] = rgba[idx * 4 + 1] = rgba[idx * 4 + 2] = 255;
+            rgba[idx * 4 + 3] = 220;
+          }
+        }
+      }
+    }
   } else {
     width = height = hotX = hotY = 0;
     rgba.clear();
-    ok = true;  // A monochrome cursor uses the Android fallback pointer.
+    ok = true;  // Unknown cursor format falls back to the Android pointer.
   }
   if (icon.hbmColor) DeleteObject(icon.hbmColor);
   if (icon.hbmMask) DeleteObject(icon.hbmMask);
@@ -135,7 +204,12 @@ bool Server::start() {
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons((u_short)port_);
-  inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);  // adb reverse lands on loopback; never expose to LAN
+  if (inet_pton(AF_INET, bindAddress_.c_str(), &a.sin_addr) != 1) {
+    closesocket(ls);
+    WSACleanup();
+    wsaStarted_ = false;
+    return false;
+  }
   if (bind(ls, (sockaddr*)&a, sizeof a) || listen(ls, 1)) {
     closesocket(ls);
     WSACleanup();
@@ -171,6 +245,12 @@ void Server::stop() {
   cv_.notify_all();
   if (acceptThread_.joinable()) acceptThread_.join();
   if (wsaStarted_) { WSACleanup(); wsaStarted_ = false; }
+}
+
+void Server::setAuthToken(const auth::Token& token, bool required) {
+  std::lock_guard<std::mutex> l(authMu_);
+  expectedToken_ = token;
+  tokenRequired_ = required;
 }
 
 void Server::dropClient() {
@@ -228,7 +308,8 @@ void Server::acceptLoop() {
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
     if (!recvAll(c, hb, sizeof hb)) { closeClient(c); continue; }
     std::memcpy(&h, hb, sizeof h);
-    if (h.magic != proto::kMagic || h.type != proto::HELLO || h.length != 7) {
+    if (h.magic != proto::kMagic || h.type != proto::HELLO ||
+        (h.length != 7 && h.length != 7 + auth::kTokenBytes)) {
       closeClient(c);
       continue;
     }
@@ -242,6 +323,19 @@ void Server::acceptLoop() {
     if (!screenWidth || !screenHeight || !refreshHz || !codecMask || (codecMask & ~0x03)) {
       closeClient(c);
       continue;
+    }
+    {
+      std::lock_guard<std::mutex> l(authMu_);
+      if (tokenRequired_) {
+        const bool hasValidToken =
+            h.length == 7 + auth::kTokenBytes &&
+            auth::constantTimeEqual(hello.data() + 7, expectedToken_.data(), auth::kTokenBytes);
+        if (!hasValidToken) {
+          std::printf("[net] rejected client: missing or wrong pairing token\n");
+          closeClient(c);
+          continue;
+        }
+      }
     }
     auto cfg = makeConfig ? makeConfig() : std::vector<uint8_t>{};
     if (cfg.empty()) {
@@ -384,7 +478,7 @@ void Server::senderLoop(uintptr_t sock) {
 
 void Server::enqueue(std::vector<uint8_t>&& frame, bool droppable) {
   std::lock_guard<std::mutex> l(mu_);
-  q_.push_back({std::move(frame), droppable});
+  q_.push_back({std::move(frame), droppable ? QueueKind::Video : QueueKind::Control});
   cv_.notify_one();
 }
 
@@ -401,23 +495,17 @@ void Server::enqueueCursor(std::vector<uint8_t>&& frame) {
     if (it->bytes.size() >= sizeof(h) && superseded) it = q_.erase(it);
     else ++it;
   }
-  q_.push_back({std::move(frame), false});
+  q_.push_back({std::move(frame), QueueKind::Control});
   cv_.notify_one();
 }
 
 void Server::sendCursor(int monitorX, int monitorY, int width, int height) {
   if (!clientAlive_ || width <= 0 || height <= 0) return;
-  static HCURSOR cachedCursor = nullptr;
-  static uint16_t shapeWidth = 0, shapeHeight = 0, hotX = 0, hotY = 0;
-  static std::vector<uint8_t> shape;
-  static int lastX = -1, lastY = -1;
-  static bool lastVisible = false;
-  static uint64_t previousGeneration = 0;
   const uint64_t generation = clientGeneration_.load();
-  if (generation != previousGeneration) {
-    lastX = lastY = -1;
-    lastVisible = false;
-    previousGeneration = generation;
+  if (generation != cursorPrevGeneration_) {
+    cursorLastX_ = cursorLastY_ = -1;
+    cursorLastVisible_ = false;
+    cursorPrevGeneration_ = generation;
   }
   CURSORINFO ci{sizeof(ci)};
   if (!GetCursorInfo(&ci)) return;
@@ -426,32 +514,62 @@ void Server::sendCursor(int monitorX, int monitorY, int width, int height) {
       ci.ptScreenPos.x < monitorX + width && ci.ptScreenPos.y < monitorY + height;
   float x = std::clamp((ci.ptScreenPos.x - monitorX) / (float)std::max(1, width - 1), 0.f, 1.f);
   float y = std::clamp((ci.ptScreenPos.y - monitorY) / (float)std::max(1, height - 1), 0.f, 1.f);
-  bool shapeChanged = ci.hCursor != cachedCursor;
-  bool sendShape = shapeChanged || lastX == -1;
+  bool shapeChanged = static_cast<void*>(ci.hCursor) != cachedCursor_;
+  bool sendShape = shapeChanged || cursorLastX_ == -1;
   if (shapeChanged) {
-    cachedCursor = ci.hCursor;
-    if (!readCursorShape(ci.hCursor, shapeWidth, shapeHeight, hotX, hotY, shape)) {
-      shapeWidth = shapeHeight = hotX = hotY = 0;
-      shape.clear();
+    cachedCursor_ = static_cast<void*>(ci.hCursor);
+    if (!readCursorShape(ci.hCursor, cursorShapeWidth_, cursorShapeHeight_,
+                         cursorHotX_, cursorHotY_, cursorShape_)) {
+      cursorShapeWidth_ = cursorShapeHeight_ = cursorHotX_ = cursorHotY_ = 0;
+      cursorShape_.clear();
     }
   }
   int px = (int)(x * 65535), py = (int)(y * 65535);
-  if (!sendShape && visible == lastVisible && px == lastX && py == lastY) return;
-  lastVisible = visible;
-  lastX = px;
-  lastY = py;
+  if (!sendShape && visible == cursorLastVisible_ && px == cursorLastX_ && py == cursorLastY_) return;
+  cursorLastVisible_ = visible;
+  cursorLastX_ = px;
+  cursorLastY_ = py;
 
-  std::vector<uint8_t> payload(17 + (sendShape ? shape.size() : 0));
+  std::vector<uint8_t> payload(17 + (sendShape ? cursorShape_.size() : 0));
   std::memcpy(payload.data(), &x, 4);
   std::memcpy(payload.data() + 4, &y, 4);
   payload[8] = visible ? 1 : 0;
-  std::memcpy(payload.data() + 9, &shapeWidth, 2);
-  std::memcpy(payload.data() + 11, &shapeHeight, 2);
-  std::memcpy(payload.data() + 13, &hotX, 2);
-  std::memcpy(payload.data() + 15, &hotY, 2);
-  if (sendShape && !shape.empty()) std::memcpy(payload.data() + 17, shape.data(), shape.size());
+  std::memcpy(payload.data() + 9, &cursorShapeWidth_, 2);
+  std::memcpy(payload.data() + 11, &cursorShapeHeight_, 2);
+  std::memcpy(payload.data() + 13, &cursorHotX_, 2);
+  std::memcpy(payload.data() + 15, &cursorHotY_, 2);
+  if (sendShape && !cursorShape_.empty())
+    std::memcpy(payload.data() + 17, cursorShape_.data(), cursorShape_.size());
   enqueueCursor(proto::makeFrame(proto::CURSOR, sendShape ? proto::CURSOR_SHAPE : 0,
                                  nowUs(), payload.data(), (uint32_t)payload.size()));
+}
+
+void Server::sendAudio(uint32_t sampleRate, uint8_t channels, const int16_t* samples,
+                       size_t sampleCount, uint64_t ptsUs) {
+  if (!clientAlive_ || !samples || sampleCount == 0 || (channels != 1 && channels != 2)) return;
+  const size_t pcmBytes = sampleCount * sizeof(int16_t);
+  std::vector<uint8_t> payload(6 + pcmBytes);
+  std::memcpy(payload.data(), &sampleRate, 4);
+  payload[4] = channels;
+  payload[5] = 16;
+  std::memcpy(payload.data() + 6, samples, pcmBytes);
+  auto f = proto::makeFrame(proto::AUDIO, 0, ptsUs, payload.data(),
+                            static_cast<uint32_t>(payload.size()));
+  std::lock_guard<std::mutex> l(mu_);
+  size_t queuedAudio = 0;
+  for (const auto& item : q_) {
+    if (item.kind == QueueKind::Audio) ++queuedAudio;
+  }
+  while (queuedAudio >= 6) {
+    auto it = std::find_if(q_.begin(), q_.end(), [](const Item& item) {
+      return item.kind == QueueKind::Audio;
+    });
+    if (it == q_.end()) break;
+    q_.erase(it);
+    --queuedAudio;
+  }
+  q_.push_back({std::move(f), QueueKind::Audio});
+  cv_.notify_one();
 }
 
 void Server::sendVideo(const uint8_t* data, size_t len, bool key, uint64_t ptsUs) {
@@ -464,20 +582,20 @@ void Server::sendVideo(const uint8_t* data, size_t len, bool key, uint64_t ptsUs
     // Keep at most 2 video frames waiting. If we're over, the decoder can't keep a valid
     // reference chain anyway, so drop all queued delta frames and ask for a fresh IDR.
     size_t videos = 0;
-    for (auto& i : q_) videos += i.droppable;
+    for (auto& i : q_) videos += (i.kind == QueueKind::Video);
     if (!key && videos >= 2) {
       for (auto it = q_.begin(); it != q_.end();) {
-        if (it->droppable) { it = q_.erase(it); stats_.framesDropped++; } else ++it;
+        if (it->kind == QueueKind::Video) { it = q_.erase(it); stats_.framesDropped++; } else ++it;
       }
       stats_.framesDropped++;  // the frame we were about to enqueue
       needIdr = true;
     } else {
       if (key) {  // a keyframe supersedes anything queued before it
         for (auto it = q_.begin(); it != q_.end();) {
-          if (it->droppable) { it = q_.erase(it); stats_.framesDropped++; } else ++it;
+          if (it->kind == QueueKind::Video) { it = q_.erase(it); stats_.framesDropped++; } else ++it;
         }
       }
-      q_.push_back({std::move(f), true});
+      q_.push_back({std::move(f), QueueKind::Video});
       stats_.framesSent++;
       cv_.notify_one();
     }

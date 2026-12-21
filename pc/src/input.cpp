@@ -20,8 +20,14 @@ bool InputInjector::init() {
 POINT InputInjector::map(float nx, float ny) const {
   nx = std::clamp(nx, 0.f, 1.f);
   ny = std::clamp(ny, 0.f, 1.f);
-  LONG w = target_.right - target_.left, h = target_.bottom - target_.top;
-  return {target_.left + (LONG)(nx * (w - 1)), target_.top + (LONG)(ny * (h - 1))};
+  RECT rect;
+  {
+    std::lock_guard<std::mutex> lock(targetMu_);
+    rect = target_;
+  }
+  LONG w = std::max<LONG>(1, rect.right - rect.left);
+  LONG h = std::max<LONG>(1, rect.bottom - rect.top);
+  return {rect.left + (LONG)(nx * (w - 1)), rect.top + (LONG)(ny * (h - 1))};
 }
 
 void InputInjector::handle(const proto::TouchEvent* ev, int n) {

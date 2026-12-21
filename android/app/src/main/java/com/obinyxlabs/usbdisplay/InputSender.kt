@@ -1,4 +1,4 @@
-package com.example.usbdisplay
+package com.obinyxlabs.usbdisplay
 
 import android.os.Handler
 import android.os.Looper
@@ -20,61 +20,108 @@ class InputSender(
     private val onPointerMove: (Float, Float) -> Unit,
 ) {
     var mode = InputMode.TOUCH
+        set(value) {
+            if (field == InputMode.TRACKPAD && value != InputMode.TRACKPAD) releaseTrackpadDrag()
+            field = value
+        }
     @Volatile var forwardingEnabled = true
     private val ui = Handler(Looper.getMainLooper())
     private var cursorX = 0.5f
     private var cursorY = 0.5f
     private var lastX = 0f
     private var lastY = 0f
+    private var lastCentroidX = 0f
     private var lastCentroidY = 0f
     private var downAt = 0L
     private var downX = 0f
     private var downY = 0f
+    private var downCentroidX = 0f
     private var downCentroidY = 0f
     private var moved = false
     private var twoFingerGesture = false
     private var directScroll = false
+    private var lastStylusEventMs = 0L
+    private var lastTapUpAt = 0L
+    private var lastTapUpX = 0f
+    private var lastTapUpY = 0f
+    private var trackpadDragging = false
 
-    fun onTouch(v: View, e: MotionEvent): Boolean =
-        if (!forwardingEnabled) true
-        else if (mode == InputMode.TRACKPAD) trackpad(v, e) else direct(v, e)
+    private fun isStylusTool(toolType: Int): Boolean =
+        toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+
+    private fun shouldIgnorePointer(e: MotionEvent, pointerIndex: Int): Boolean {
+        val toolType = e.getToolType(pointerIndex)
+        if (isStylusTool(toolType) || toolType == MotionEvent.TOOL_TYPE_MOUSE) return false
+        if (mode == InputMode.STYLUS) return true
+        // Smart palm rejection in Touch mode while stylus is actively hovering/drawing.
+        return lastStylusEventMs != 0L && (e.eventTime - lastStylusEventMs) in 0L..500L
+    }
+
+    private fun noteStylusActivity(e: MotionEvent) {
+        for (i in 0 until e.pointerCount) {
+            if (isStylusTool(e.getToolType(i))) {
+                lastStylusEventMs = e.eventTime
+                return
+            }
+        }
+    }
+
+    fun releaseTrackpadDrag() {
+        if (trackpadDragging) {
+            trackpadDragging = false
+            sendMouse(cursorX, cursorY, Protocol.ACTION_UP, 1)
+        }
+    }
+
+    fun onTouch(v: View, e: MotionEvent): Boolean {
+        if (!forwardingEnabled) return true
+        noteStylusActivity(e)
+        return if (mode == InputMode.TRACKPAD) trackpad(v, e) else direct(v, e)
+    }
 
     private fun direct(v: View, e: MotionEvent): Boolean {
         val w = v.width.toFloat().coerceAtLeast(1f)
         val h = v.height.toFloat().coerceAtLeast(1f)
-        if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount == 2) {
+        val allowTwoFingerScroll = mode == InputMode.TOUCH &&
+            (lastStylusEventMs == 0L || e.eventTime - lastStylusEventMs > 500L)
+
+        if (allowTwoFingerScroll && e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount == 2) {
+            lastCentroidX = (e.getX(0) + e.getX(1)) * 0.5f
             lastCentroidY = (e.getY(0) + e.getY(1)) * 0.5f
+            twoFingerDistance = kotlin.math.hypot(
+                (e.getX(0) - e.getX(1)).toDouble(), (e.getY(0) - e.getY(1)).toDouble()
+            ).toFloat()
         }
-        if (e.actionMasked == MotionEvent.ACTION_MOVE && e.pointerCount == 2) {
+        if (allowTwoFingerScroll && e.actionMasked == MotionEvent.ACTION_MOVE && e.pointerCount == 2) {
+            val centroidX = (e.getX(0) + e.getX(1)) * 0.5f
             val centroidY = (e.getY(0) + e.getY(1)) * 0.5f
+            val dx = centroidX - lastCentroidX
             val dy = centroidY - lastCentroidY
+            val centroidDelta = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
             val distanceChange = abs(
                 kotlin.math.hypot((e.getX(0) - e.getX(1)).toDouble(), (e.getY(0) - e.getY(1)).toDouble())
                     .toFloat() - twoFingerDistance
             )
-            if (directScroll || abs(dy) > 2f && abs(dy) > distanceChange) {
+            if (directScroll || (centroidDelta > 2f && centroidDelta > distanceChange)) {
                 if (!directScroll) sendEvents(e, Protocol.ACTION_CANCEL, w, h)
                 directScroll = true
-                val centerX = ((e.getX(0) + e.getX(1)) * 0.5f / w).coerceIn(0f, 1f)
+                val centerX = (centroidX / w).coerceIn(0f, 1f)
                 val centerY = (centroidY / h).coerceIn(0f, 1f)
                 moveFallback(centerX, centerY)
-                conn.sendScroll(
-                    0f, -dy / (40f * v.resources.displayMetrics.density),
-                    centerX, centerY
-                )
+                val scale = 40f * v.resources.displayMetrics.density
+                conn.sendScroll(-dx / scale, -dy / scale, centerX, centerY)
+                lastCentroidX = centroidX
                 lastCentroidY = centroidY
                 return true
             }
+            lastCentroidX = centroidX
             lastCentroidY = centroidY
-        } else if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount == 2) {
-            twoFingerDistance = kotlin.math.hypot(
-                (e.getX(0) - e.getX(1)).toDouble(), (e.getY(0) - e.getY(1)).toDouble()
-            ).toFloat()
         }
 
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 directScroll = false
+                if (shouldIgnorePointer(e, e.actionIndex)) return true
                 if (e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
                     ui.postDelayed(longPress, 500)
                     longPressX = e.x / w
@@ -88,6 +135,7 @@ class InputSender(
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 ui.removeCallbacks(longPress)
+                if (shouldIgnorePointer(e, e.actionIndex)) return true
                 sendEvents(e, Protocol.ACTION_DOWN, w, h, e.actionIndex)
             }
             MotionEvent.ACTION_MOVE -> {
@@ -95,14 +143,18 @@ class InputSender(
                 if (kotlin.math.hypot((e.x - longPressViewX).toDouble(), (e.y - longPressViewY).toDouble()) > slop) {
                     ui.removeCallbacks(longPress)
                 }
-                for (i in 0 until e.pointerCount) moveFallback(e.getX(i) / w, e.getY(i) / h)
+                for (i in 0 until e.pointerCount) {
+                    if (!shouldIgnorePointer(e, i)) moveFallback(e.getX(i) / w, e.getY(i) / h)
+                }
                 if (!directScroll) sendEvents(e, Protocol.ACTION_MOVE, w, h)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 ui.removeCallbacks(longPress)
                 if (directScroll) {
                     if (e.actionMasked == MotionEvent.ACTION_UP) directScroll = false
-                } else sendEvents(e, Protocol.ACTION_UP, w, h, e.actionIndex)
+                } else if (!shouldIgnorePointer(e, e.actionIndex)) {
+                    sendEvents(e, Protocol.ACTION_UP, w, h, e.actionIndex)
+                }
             }
             MotionEvent.ACTION_CANCEL -> {
                 ui.removeCallbacks(longPress)
@@ -129,6 +181,7 @@ class InputSender(
     private fun trackpad(v: View, e: MotionEvent): Boolean {
         val w = v.width.toFloat().coerceAtLeast(1f)
         val h = v.height.toFloat().coerceAtLeast(1f)
+        val tapSlop = ViewConfiguration.get(v.context).scaledTouchSlop
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downAt = e.eventTime
@@ -138,30 +191,45 @@ class InputSender(
                 downY = e.y
                 moved = false
                 twoFingerGesture = false
+                // Double-tap-and-hold initiates a left-button drag in Trackpad mode.
+                val sinceLastTap = e.eventTime - lastTapUpAt
+                val nearLastTap = kotlin.math.hypot(
+                    (e.x - lastTapUpX).toDouble(), (e.y - lastTapUpY).toDouble()
+                ) <= tapSlop * 2.5
+                if (sinceLastTap in 1L..300L && nearLastTap) {
+                    trackpadDragging = true
+                    sendMouse(cursorX, cursorY, Protocol.ACTION_DOWN, 1)
+                }
                 moveFallback(cursorX, cursorY)
                 return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (trackpadDragging) releaseTrackpadDrag()
                 if (e.pointerCount >= 2) {
                     twoFingerGesture = true
+                    lastCentroidX = (e.getX(0) + e.getX(1)) * 0.5f
                     lastCentroidY = (e.getY(0) + e.getY(1)) * 0.5f
+                    downCentroidX = lastCentroidX
                     downCentroidY = lastCentroidY
                 }
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 // Fingers jitter during a tap; only travel beyond the system slop counts as a move.
-                val tapSlop = ViewConfiguration.get(v.context).scaledTouchSlop
                 if (e.pointerCount >= 2 && twoFingerGesture) {
-                    val centroid = (e.getY(0) + e.getY(1)) * 0.5f
-                    val dy = centroid - lastCentroidY
-                    if (abs(centroid - downCentroidY) > tapSlop) moved = true
-                    if (abs(dy) > 0.5f) {
-                        conn.sendScroll(
-                            0f, -dy / (40f * v.resources.displayMetrics.density), cursorX, cursorY
-                        )
+                    val centroidX = (e.getX(0) + e.getX(1)) * 0.5f
+                    val centroidY = (e.getY(0) + e.getY(1)) * 0.5f
+                    val dx = centroidX - lastCentroidX
+                    val dy = centroidY - lastCentroidY
+                    if (abs(centroidX - downCentroidX) > tapSlop || abs(centroidY - downCentroidY) > tapSlop) {
+                        moved = true
                     }
-                    lastCentroidY = centroid
+                    if (abs(dx) > 0.5f || abs(dy) > 0.5f) {
+                        val scale = 40f * v.resources.displayMetrics.density
+                        conn.sendScroll(-dx / scale, -dy / scale, cursorX, cursorY)
+                    }
+                    lastCentroidX = centroidX
+                    lastCentroidY = centroidY
                 } else {
                     val dx = e.x - lastX
                     val dy = e.y - lastY
@@ -172,7 +240,7 @@ class InputSender(
                     cursorX = (cursorX + dx * acceleration / w).coerceIn(0f, 1f)
                     cursorY = (cursorY + dy * acceleration / h).coerceIn(0f, 1f)
                     moveFallback(cursorX, cursorY)
-                    sendMouse(cursorX, cursorY, Protocol.ACTION_MOVE, 0)
+                    sendMouse(cursorX, cursorY, Protocol.ACTION_MOVE, if (trackpadDragging) 1 else 0)
                     lastX = e.x
                     lastY = e.y
                 }
@@ -183,11 +251,22 @@ class InputSender(
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                if (!moved && !twoFingerGesture && e.eventTime - downAt < 500) click(cursorX, cursorY)
+                if (trackpadDragging) {
+                    releaseTrackpadDrag()
+                    lastTapUpAt = 0L
+                } else if (!moved && !twoFingerGesture && e.eventTime - downAt < 500) {
+                    click(cursorX, cursorY)
+                    lastTapUpAt = e.eventTime
+                    lastTapUpX = e.x
+                    lastTapUpY = e.y
+                } else {
+                    lastTapUpAt = 0L
+                }
                 twoFingerGesture = false
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                releaseTrackpadDrag()
                 twoFingerGesture = false
                 return true
             }
@@ -211,6 +290,7 @@ class InputSender(
             return true
         }
         if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
+            lastStylusEventMs = e.eventTime
             moveFallback(x, y)
             sendEvent(
                 0, Protocol.ACTION_HOVER, toolFor(tool), barrel(e), x, y,
@@ -243,7 +323,10 @@ class InputSender(
         sendEvent(0, action, Protocol.TOOL_MOUSE, buttons, x, y, 0f, 0f, 0f)
 
     private fun sendEvents(e: MotionEvent, action: Int, w: Float, h: Float, onlyIndex: Int = -1) {
-        val indices = if (onlyIndex >= 0) listOf(onlyIndex) else (0 until e.pointerCount).toList()
+        val rawIndices = if (onlyIndex >= 0) listOf(onlyIndex) else (0 until e.pointerCount).toList()
+        val indices = if (action == Protocol.ACTION_CANCEL) rawIndices
+                      else rawIndices.filterNot { shouldIgnorePointer(e, it) }
+        if (indices.isEmpty()) return
         val buffer = ByteBuffer.allocate(Protocol.TOUCH_EVENT_SIZE * indices.size).order(ByteOrder.LITTLE_ENDIAN)
         indices.forEach { i ->
             val toolType = e.getToolType(i)

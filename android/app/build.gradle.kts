@@ -4,19 +4,33 @@ plugins {
 }
 
 android {
-    namespace = "com.example.usbdisplay"
+    namespace = "com.obinyxlabs.usbdisplay"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.example.usbdisplay"
+        applicationId = "com.obinyxlabs.usbdisplay"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
+
+    signingConfigs {
+        val keystorePath = System.getenv("USB_DISPLAY_KEYSTORE")
+        if (!keystorePath.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("USB_DISPLAY_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("USB_DISPLAY_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("USB_DISPLAY_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
         }
     }
     compileOptions {

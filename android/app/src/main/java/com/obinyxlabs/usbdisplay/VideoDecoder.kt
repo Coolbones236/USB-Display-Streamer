@@ -1,17 +1,22 @@
-package com.example.usbdisplay
+package com.obinyxlabs.usbdisplay
 
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Hardware MediaCodec decoder in low-latency mode.
  * Input comes from the network thread; a separate thread drains output and renders immediately.
  */
-class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
+class VideoDecoder(
+    private val restartExecutor: ExecutorService? = null,
+    private val onNeedKeyframe: () -> Unit,
+) {
 
     @Volatile private var codec: MediaCodec? = null
     private var outputThread: Thread? = null
@@ -137,7 +142,18 @@ class VideoDecoder(private val onNeedKeyframe: () -> Unit) {
         }
     }
 
-    private fun restartAsync() = Thread { restart() }.start()
+    private fun restartAsync() {
+        val exec = restartExecutor
+        if (exec != null) {
+            try {
+                exec.execute { restart() }
+            } catch (_: RejectedExecutionException) {
+                // Activity is shutting down; ignore restart request.
+            }
+        } else {
+            Thread({ restart() }, "usb-display-decode-restart").apply { isDaemon = true }.start()
+        }
+    }
 
     private fun drain(mc: MediaCodec) {
         val info = MediaCodec.BufferInfo()

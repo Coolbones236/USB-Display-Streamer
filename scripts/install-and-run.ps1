@@ -10,10 +10,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
 
 $releaseRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$streamerPath = Join-Path $releaseRoot "usb-display.exe"
-if (-not (Test-Path -LiteralPath $streamerPath -PathType Leaf)) {
-  throw "Streamer not found: $streamerPath. Run this script from a packaged Windows release."
-}
+$streamerPath = Resolve-StreamerExecutable -RootPath $releaseRoot
 
 if (-not $Config) { $Config = Join-Path $releaseRoot "config.ini" }
 if (-not [IO.Path]::IsPathRooted($Config)) { $Config = Join-Path $releaseRoot $Config }
@@ -21,6 +18,7 @@ if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { throw "Config file n
 $Config = (Resolve-Path -LiteralPath $Config).Path
 
 $monitorMatch = Get-IniValue -Path $Config -Section "display" -Key "monitor_match"
+if (-not $monitorMatch) { $monitorMatch = Get-IniValue -Path $Config -Section "display" -Key "display_name" }
 if (-not $monitorMatch) { throw "Config [display] monitor_match is missing or empty." }
 $configuredPort = Get-IniValue -Path $Config -Section "net" -Key "port" -Default "27183"
 $parsedPort = 0
@@ -29,6 +27,10 @@ if (-not [int]::TryParse($configuredPort, [ref]$parsedPort)) {
 }
 if ($Port -eq 0) { $Port = $parsedPort }
 if ($Port -lt 1 -or $Port -gt 65535) { throw "Port must be in range 1..65535." }
+
+$tokenRequiredText = (Get-IniValue -Path $Config -Section "net" -Key "token_required" -Default "true").ToLowerInvariant()
+$tokenRequired = ($tokenRequiredText -ne "false" -and $tokenRequiredText -ne "0")
+$pairingToken = if ($tokenRequired) { Get-OrCreatePairingToken } else { "" }
 
 $adbPath = Resolve-AdbPath
 $device = Get-AdbDevice -AdbPath $adbPath -Serial $Serial
@@ -53,50 +55,28 @@ if (-not $SkipApkInstall) {
     if (-not (Test-Path -LiteralPath $ApkPath -PathType Leaf)) { throw "APK not found: $ApkPath" }
     $apk = (Resolve-Path -LiteralPath $ApkPath).Path
   } else {
-    $releaseApk = Join-Path $releaseRoot "app-debug.apk"
-    if (Test-Path -LiteralPath $releaseApk -PathType Leaf) { $apk = $releaseApk }
+    $apkCandidates = @(
+      (Join-Path $releaseRoot "app-release.apk"),
+      (Join-Path $releaseRoot "app-debug.apk"),
+      (Join-Path $releaseRoot "android\app\build\outputs\apk\debug\app-debug.apk")
+    )
+    foreach ($candidate in $apkCandidates) {
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $apk = (Resolve-Path -LiteralPath $candidate).Path
+        break
+      }
+    }
   }
 }
 
 $streamerConfig = $Config
 $temporaryConfig = ""
 if ($Port -ne $parsedPort) {
-  $configLines = [IO.File]::ReadAllLines($Config)
-  $updatedLines = New-Object 'System.Collections.Generic.List[string]'
-  $inNetSection = $false
-  $netSectionFound = $false
-  $portUpdated = $false
-  foreach ($line in $configLines) {
-    if ($line.Trim() -match '^\[([^\]]+)\]') {
-      if ($inNetSection -and -not $portUpdated) {
-        $updatedLines.Add("port = $Port")
-        $portUpdated = $true
-      }
-      $inNetSection = $Matches[1] -eq "net"
-      if ($inNetSection) { $netSectionFound = $true }
-    }
-    if ($inNetSection -and $line -match '^\s*port\s*=') {
-      $prefix = [regex]::Match($line, '^\s*port\s*=\s*').Value
-      $suffix = [regex]::Match($line, '[;#].*$').Value
-      $line = "$prefix$Port $suffix"
-      $portUpdated = $true
-    }
-    $updatedLines.Add($line)
-  }
-  if ($inNetSection -and -not $portUpdated) {
-    $updatedLines.Add("port = $Port")
-    $portUpdated = $true
-  }
-  if (-not $netSectionFound) {
-    $updatedLines.Add("")
-    $updatedLines.Add("[net]")
-    $updatedLines.Add("port = $Port")
-  }
-  $temporaryConfig = Join-Path ([IO.Path]::GetTempPath()) ("usb-display-config-" + [guid]::NewGuid().ToString("N") + ".ini")
-  [IO.File]::WriteAllLines($temporaryConfig, $updatedLines, [System.Text.UTF8Encoding]::new($false))
+  $temporaryConfig = New-PortOverrideConfig -ConfigPath $Config -Port $Port
   $streamerConfig = $temporaryConfig
 }
 
+$appId = Get-UsbDisplayAppId
 $reverseEstablished = $false
 $streamerExitCode = 0
 try {
@@ -109,7 +89,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "ADB could not install the APK (exit code $LASTEXITCODE)." }
   }
 
-  & $adbPath -s $device.Serial shell am start -n "com.example.usbdisplay/.MainActivity" --ei port $Port
+  $startArgs = @("-s", $device.Serial, "shell", "am", "start", "-n", "$appId/.MainActivity", "--ei", "port", "$Port")
+  if ($pairingToken) { $startArgs += @("--es", "token", $pairingToken) }
+  & $adbPath @startArgs
   if ($LASTEXITCODE -ne 0) { throw "Could not launch the USB Display app on the tablet." }
 
   Write-Host "Starting streamer with config: $streamerConfig"

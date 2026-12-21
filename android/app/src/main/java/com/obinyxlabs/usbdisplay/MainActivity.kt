@@ -1,7 +1,9 @@
-package com.example.usbdisplay
+package com.obinyxlabs.usbdisplay
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -42,11 +44,14 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     private lateinit var overlay: TextView
     private lateinit var conn: Connection
     private lateinit var decoder: VideoDecoder
+    private lateinit var audioPlayer: AudioPlayer
     private lateinit var input: InputSender
     private lateinit var keyboardField: EditText
     private lateinit var controls: LinearLayout
     private lateinit var pill: Button
     private lateinit var modeButton: Button
+    private lateinit var audioButton: Button
+    private lateinit var hostButton: Button
     private lateinit var connectionButton: Button
     private lateinit var hudExpanded: LinearLayout
     private lateinit var hudCollapsed: Button
@@ -67,6 +72,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     private var surfaceHeight = 0
     @Volatile private var activityResumed = false
     private val heldModifiers = mutableSetOf<Int>()
+    private val modifierButtons = mutableMapOf<Int, Button>()
     private val decoderWorker: ExecutorService = Executors.newSingleThreadExecutor {
         Thread(it, "usb-display-decoder-control").apply { isDaemon = true }
     }
@@ -110,6 +116,15 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         })
         keyboardField = createKeyboardField()
         root.addView(keyboardField, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
+
+        val host = resolveHost(intent)
+        val port = resolvePort(intent)
+        val token = resolvePairingToken(intent)
+        conn = Connection(host, port, token, this)
+        decoder = VideoDecoder(decoderWorker) { conn.requestIdr() }
+        audioPlayer = AudioPlayer()
+        input = InputSender(conn, mouseCursor::updatePosition)
+
         buildControls()
         setContentView(root)
         root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
@@ -119,25 +134,63 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         }
         goImmersive()
 
-        val port = intent.getIntExtra("port", 27183).takeIf { it in 1..65535 } ?: 27183
-        conn = Connection(port, this)
-        decoder = VideoDecoder { conn.requestIdr() }
-        input = InputSender(conn, mouseCursor::updatePosition)
         surfaceView.holder.addCallback(this)
         surfaceView.setOnTouchListener { v, e -> input.onTouch(v, e) }
         surfaceView.setOnHoverListener { v, e -> input.onHover(v, e) }
         buildHud()
     }
 
+    override fun onNewIntent(newIntent: Intent) {
+        super.onNewIntent(newIntent)
+        setIntent(newIntent)
+        val host = resolveHost(newIntent)
+        val port = resolvePort(newIntent)
+        val token = resolvePairingToken(newIntent)
+        conn.updateEndpoint(host, port, token)
+        updateHostButtonLabel()
+        if (activityResumed) reconnect()
+    }
+
+    private fun resolveHost(src: Intent?): String {
+        val prefs = getSharedPreferences("usb_display", Context.MODE_PRIVATE)
+        val extraHost = src?.getStringExtra("host")?.trim()
+        if (!extraHost.isNullOrEmpty()) {
+            prefs.edit().putString("host", extraHost).apply()
+            return extraHost
+        }
+        return prefs.getString("host", "127.0.0.1")?.ifBlank { "127.0.0.1" } ?: "127.0.0.1"
+    }
+
+    private fun resolvePort(src: Intent?): Int {
+        val prefs = getSharedPreferences("usb_display", Context.MODE_PRIVATE)
+        val extraPort = src?.getIntExtra("port", -1) ?: -1
+        if (extraPort in 1..65535) {
+            prefs.edit().putInt("port", extraPort).apply()
+            return extraPort
+        }
+        return prefs.getInt("port", 27183).takeIf { it in 1..65535 } ?: 27183
+    }
+
+    private fun resolvePairingToken(src: Intent?): ByteArray? {
+        val prefs = getSharedPreferences("usb_display", Context.MODE_PRIVATE)
+        val extraHex = src?.getStringExtra("token")
+        val parsedExtra = Protocol.parseHexToken(extraHex)
+        if (parsedExtra != null && extraHex != null) {
+            prefs.edit().putString("pairing_token", extraHex.trim().lowercase()).apply()
+            return parsedExtra
+        }
+        return Protocol.parseHexToken(prefs.getString("pairing_token", null))
+    }
+
     override fun onResume() {
         super.onResume()
         activityResumed = true
         goImmersive()
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealMetrics(dm)
-        @Suppress("DEPRECATION") val hz = windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
+        val width = displayWidth()
+        val height = displayHeight()
+        val hz = displayRefreshRate()
         submitConnection {
-            if (activityResumed) conn.start(dm.widthPixels, dm.heightPixels, hz)
+            if (activityResumed) conn.start(width, height, hz)
         }
         val surface = surfaceView.holder.surface
         submitDecoder {
@@ -156,6 +209,8 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         ui.removeCallbacks(statsTick)
         ui.removeCallbacks(hudAutoCollapse)
         releaseModifiers()
+        input.releaseTrackpadDrag()
+        audioPlayer.reset()
         submitConnection { conn.stop() }
         submitDecoder { decoder.setSurface(null) }
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(keyboardField.windowToken, 0)
@@ -164,6 +219,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
     override fun onDestroy() {
         ui.removeCallbacks(hudAutoCollapse)
+        audioPlayer.release()
         submitDecoder { decoder.release() }
         decoderWorker.shutdown()
         connectionWorker.shutdown()
@@ -258,6 +314,11 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         decoder.feed(data, key)
     }
 
+    override fun onAudio(chunk: AudioChunk) {
+        bytesWindow.addAndGet(chunk.pcm.size.toLong())
+        audioPlayer.submit(chunk)
+    }
+
     override fun onRtt(ms: Double) { rttMs = ms }
 
     override fun onCursor(cursor: CursorUpdate) {
@@ -268,8 +329,11 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     }
 
     override fun onDisconnected() {
+        audioPlayer.reset()
         ui.post {
             releaseModifiers()
+            input.releaseTrackpadDrag()
+            mouseCursor.clear()
             overlay.visibility = View.VISIBLE
         }
     }
@@ -315,11 +379,12 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 if (connected) {
                     val c = cfg
                     append("${c?.width ?: "--"}x${c?.height ?: "--"} ${if (c?.hevc == true) "HEVC" else "H.264"}")
-                    append("\n%.1f FPS  %.1f Mbps  RTT ".format(fps, mbps))
+                    append("\n%.1f FPS  %.1f Mbps  dec %.1f ms  RTT ".format(fps, mbps, decoder.decodeMs))
                     append(if (rttMs.isFinite()) "%.1f ms".format(rttMs) else "--")
                 } else append(state)
             }
             modeButton.text = "Mode: ${input.mode.name.lowercase().replaceFirstChar { it.uppercase() }}"
+            audioButton.text = if (audioPlayer.muted) "Audio: OFF" else "Audio: ON"
             connectionButton.text = if (conn.isRunning) "Disconnect" else "Connect"
             updateHud(fps)
             ui.postDelayed(this, 250)
@@ -341,6 +406,14 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             }
         }
         controls.addView(modeButton)
+        audioButton = button("Audio: ON") {
+            audioPlayer.muted = !audioPlayer.muted
+            audioButton.text = if (audioPlayer.muted) "Audio: OFF" else "Audio: ON"
+        }
+        controls.addView(audioButton)
+        hostButton = button("Host: USB (127.0.0.1)") { showHostDialog() }
+        updateHostButtonLabel()
+        controls.addView(hostButton)
         controls.addView(button("Keyboard") { toggleKeyboard() })
         controls.addView(button("Telemetry") { statsVisible = !statsVisible })
         val keys = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -348,7 +421,16 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             "Esc" to KeyEvent.KEYCODE_ESCAPE, "Tab" to KeyEvent.KEYCODE_TAB,
             "Ctrl" to KeyEvent.KEYCODE_CTRL_LEFT, "Alt" to KeyEvent.KEYCODE_ALT_LEFT,
             "Win" to KeyEvent.KEYCODE_META_LEFT, "Del" to KeyEvent.KEYCODE_FORWARD_DEL,
-        ).forEach { (label, key) -> keys.addView(button(label) { sendShortcut(key) }) }
+        ).forEach { (label, key) ->
+            val btn = button(label) { sendShortcut(key) }
+            when (key) {
+                KeyEvent.KEYCODE_CTRL_LEFT -> modifierButtons[0x11] = btn
+                KeyEvent.KEYCODE_ALT_LEFT -> modifierButtons[0x12] = btn
+                KeyEvent.KEYCODE_META_LEFT -> modifierButtons[0x5B] = btn
+            }
+            keys.addView(btn)
+        }
+        updateModifierHighlights()
         listOf(
             "←" to KeyEvent.KEYCODE_DPAD_LEFT, "↑" to KeyEvent.KEYCODE_DPAD_UP,
             "↓" to KeyEvent.KEYCODE_DPAD_DOWN, "→" to KeyEvent.KEYCODE_DPAD_RIGHT,
@@ -388,7 +470,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         var dragging = false
         pill.setOnTouchListener { view, event ->
             when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
+                MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
                     downRawY = event.rawY
                     downTranslationX = view.translationX
@@ -396,7 +478,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                     dragging = false
                     true
                 }
-                android.view.MotionEvent.ACTION_MOVE -> {
+                MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downRawX
                     val dy = event.rawY - downRawY
                     if (kotlin.math.abs(dx) + kotlin.math.abs(dy) > 8f) dragging = true
@@ -406,13 +488,63 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                     }
                     true
                 }
-                android.view.MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_UP -> {
                     if (!dragging) view.performClick()
                     true
                 }
                 else -> true
             }
         }
+    }
+
+    private fun updateHostButtonLabel() {
+        if (!::hostButton.isInitialized) return
+        val h = conn.currentHost
+        val p = conn.currentPort
+        hostButton.text = if (h == "127.0.0.1") "Host: USB (:$p)" else "Host: $h:$p"
+    }
+
+    private fun showHostDialog() {
+        val prefs = getSharedPreferences("usb_display", Context.MODE_PRIVATE)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (16 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, 0)
+        }
+        val hostInput = EditText(this).apply {
+            hint = "127.0.0.1 (USB) or PC LAN IP"
+            setText(conn.currentHost)
+            setSingleLine(true)
+        }
+        val portInput = EditText(this).apply {
+            hint = "Port (27183)"
+            setText(conn.currentPort.toString())
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+        }
+        container.addView(hostInput)
+        container.addView(portInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("PC Connection Target")
+            .setView(container)
+            .setPositiveButton("Connect") { _, _ ->
+                val newHost = hostInput.text.toString().trim().ifBlank { "127.0.0.1" }
+                val newPort = portInput.text.toString().trim().toIntOrNull()
+                    ?.takeIf { it in 1..65535 } ?: conn.currentPort
+                prefs.edit().putString("host", newHost).putInt("port", newPort).apply()
+                conn.updateEndpoint(newHost, newPort, resolvePairingToken(null))
+                updateHostButtonLabel()
+                reconnect()
+            }
+            .setNeutralButton("Reset to USB") { _, _ ->
+                prefs.edit().putString("host", "127.0.0.1").apply()
+                conn.updateEndpoint("127.0.0.1", conn.currentPort, resolvePairingToken(null))
+                updateHostButtonLabel()
+                reconnect()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun buildHud() {
@@ -569,15 +701,29 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 heldModifiers.add(vk)
                 input.sendKey(vk, true)
             }
+            updateModifierHighlights()
         } else {
             input.sendKey(vk, true)
             input.sendKey(vk, false)
         }
     }
 
+    private fun updateModifierHighlights() {
+        val density = resources.displayMetrics.density
+        modifierButtons.forEach { (vk, btn) ->
+            val held = vk in heldModifiers
+            btn.background = GradientDrawable().apply {
+                setColor(if (held) 0xFF2D7FF9.toInt() else 0xFF3A3D45.toInt())
+                cornerRadius = 6f * density
+            }
+            btn.setTextColor(Color.WHITE)
+        }
+    }
+
     private fun releaseModifiers() {
         heldModifiers.forEach { input.sendKey(it, false) }
         heldModifiers.clear()
+        updateModifierHighlights()
     }
 
     private fun toggleKeyboard() {
@@ -668,10 +814,27 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
     private fun isModifier(vk: Int) = vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x5B
 
-    @Suppress("DEPRECATION")
-    private fun displayWidth(): Int = DisplayMetrics().also { windowManager.defaultDisplay.getRealMetrics(it) }.widthPixels
-    @Suppress("DEPRECATION")
-    private fun displayHeight(): Int = DisplayMetrics().also { windowManager.defaultDisplay.getRealMetrics(it) }.heightPixels
-    @Suppress("DEPRECATION")
-    private fun displayRefreshRate(): Int = windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
+    private fun displayWidth(): Int =
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            windowManager.currentWindowMetrics.bounds.width()
+        } else {
+            @Suppress("DEPRECATION")
+            DisplayMetrics().also { windowManager.defaultDisplay.getRealMetrics(it) }.widthPixels
+        }
+
+    private fun displayHeight(): Int =
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            windowManager.currentWindowMetrics.bounds.height()
+        } else {
+            @Suppress("DEPRECATION")
+            DisplayMetrics().also { windowManager.defaultDisplay.getRealMetrics(it) }.heightPixels
+        }
+
+    private fun displayRefreshRate(): Int =
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            (display?.refreshRate ?: 60f).toInt().coerceAtLeast(1)
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.refreshRate.toInt().coerceAtLeast(1)
+        }
 }

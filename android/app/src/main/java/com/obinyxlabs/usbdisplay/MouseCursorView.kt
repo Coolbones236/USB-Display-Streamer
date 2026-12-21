@@ -1,4 +1,4 @@
-package com.example.usbdisplay
+package com.obinyxlabs.usbdisplay
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -49,6 +49,14 @@ class MouseCursorView(context: Context) : View(context) {
 
     fun setVideoScale(scale: Float) {
         videoScale = scale
+        invalidate()
+    }
+
+    fun clear() {
+        fallbackVisible = false
+        fallbackPending = false
+        remoteVisible = false
+        shape = null
         invalidate()
     }
 

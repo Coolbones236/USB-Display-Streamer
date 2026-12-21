@@ -1,4 +1,4 @@
-package com.example.usbdisplay
+package com.obinyxlabs.usbdisplay
 
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -11,6 +11,7 @@ import java.nio.ByteOrder
 object Protocol {
     const val MAGIC = 0x5544
     const val HEADER_SIZE = 16
+    const val TOKEN_BYTES = 16
     const val MAX_PAYLOAD = 8 * 1024 * 1024
 
     const val HELLO = 0x01
@@ -24,6 +25,7 @@ object Protocol {
     const val KEY = 0x12
     const val TOUCH_EXT = 0x14
     const val CURSOR = 0x20
+    const val AUDIO = 0x21
 
     const val FLAG_KEY = 1
     const val FLAG_PARAMS = 2
@@ -88,10 +90,34 @@ object Protocol {
         return true
     }
 
-    fun helloPayload(width: Int, height: Int, hz: Int, codecMask: Int): ByteArray =
-        ByteBuffer.allocate(7).order(ByteOrder.LITTLE_ENDIAN)
+    fun parseHexToken(hex: String?): ByteArray? {
+        val cleaned = hex?.trim() ?: return null
+        if (cleaned.length != TOKEN_BYTES * 2) return null
+        val out = ByteArray(TOKEN_BYTES)
+        for (i in 0 until TOKEN_BYTES) {
+            val hi = Character.digit(cleaned[i * 2], 16)
+            val lo = Character.digit(cleaned[i * 2 + 1], 16)
+            if (hi < 0 || lo < 0) return null
+            out[i] = ((hi shl 4) or lo).toByte()
+        }
+        return out
+    }
+
+    fun helloPayload(
+        width: Int,
+        height: Int,
+        hz: Int,
+        codecMask: Int,
+        token: ByteArray? = null,
+    ): ByteArray {
+        val validToken = token?.takeIf { it.size == TOKEN_BYTES }
+        val buf = ByteBuffer.allocate(if (validToken != null) 7 + TOKEN_BYTES else 7)
+            .order(ByteOrder.LITTLE_ENDIAN)
             .putShort(width.toShort()).putShort(height.toShort()).putShort(hz.toShort())
-            .put(codecMask.toByte()).array()
+            .put(codecMask.toByte())
+        if (validToken != null) buf.put(validToken)
+        return buf.array()
+    }
 }
 
 data class StreamConfig(
@@ -116,6 +142,30 @@ data class StreamConfig(
                 "invalid CONFIG values"
             }
             return StreamConfig(codec == 1, w, h, f, br, port)
+        }
+    }
+}
+
+data class AudioChunk(
+    val sampleRate: Int,
+    val channels: Int,
+    val pcm: ByteArray,
+) {
+    companion object {
+        fun parse(p: ByteArray): AudioChunk {
+            require(p.size > 6) { "short AUDIO packet" }
+            val b = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
+            val sampleRate = b.int
+            val channels = b.get().toInt() and 0xFF
+            val bits = b.get().toInt() and 0xFF
+            val pcmLen = p.size - 6
+            require(
+                sampleRate in 8000..192000 &&
+                    channels in 1..2 &&
+                    bits == 16 &&
+                    pcmLen % (channels * 2) == 0
+            ) { "invalid AUDIO packet" }
+            return AudioChunk(sampleRate, channels, p.copyOfRange(6, p.size))
         }
     }
 }

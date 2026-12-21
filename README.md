@@ -4,10 +4,10 @@
 
 ![Status](https://img.shields.io/badge/status-early%20WIP-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%E2%86%92%20Android%207.0%2B-blue)
-![Encoder](https://img.shields.io/badge/encoder-NVIDIA%20NVENC-76B900)
-![Protocol](https://img.shields.io/badge/transport-USB%20(ADB%20Reverse)-lightgrey)
+![Encoder](https://img.shields.io/badge/encoder-NVENC%20%7C%20AMF%20%7C%20QSV%20%7C%20x264-76B900)
+![Protocol](https://img.shields.io/badge/transport-USB%20%7C%20LAN-lightgrey)
 
-A virtual monitor on your Windows PC is captured via **DXGI Desktop Duplication**, converted and encoded on the GPU with **NVENC** (H.264 or HEVC), and streamed over an `adb reverse` TCP tunnel to an Android app that decodes it with **MediaCodec**. Touch, stylus, mouse-style, and keyboard input travel back over the same connection and are injected directly into Windows.
+A virtual monitor on your Windows PC is captured via **DXGI Desktop Duplication**, converted on the GPU (BT.709 NV12), encoded with hardware acceleration (**NVENC**, **AMD AMF**, **Intel QSV**, **Media Foundation**, or software **x264/x265** fallback), and streamed—alongside **WASAPI loopback PC audio**—over an `adb reverse` USB tunnel (or optional LAN/Wi-Fi) to an Android app that decodes video with **MediaCodec**. Touch, stylus, trackpad, mouse-style, and keyboard input travel back over the same connection and are injected directly into Windows.
 
 > [!WARNING]
 > **Early / Work in Progress:** The core path (`virtual monitor → NVENC → USB → tablet`, with touch input) has been verified on real hardware, but it has only been tested on a single PC/tablet pairing and some code paths are still marked `TODO(verify)`. Expect rough edges—please open an issue if you run into problems.
@@ -33,13 +33,13 @@ A virtual monitor on your Windows PC is captured via **DXGI Desktop Duplication*
 ## 📋 Requirements
 
 ### Windows PC
-- **OS & GPU:** Windows 10 or 11 with an **NVIDIA GPU** supporting NVENC *(NVENC-only for now)*.
+- **OS & GPU:** Windows 10 or 11. Hardware encoding automatically selects **NVIDIA NVENC**, **AMD AMF**, **Intel Quick Sync (QSV)**, or **Windows Media Foundation**, falling back to software **x264/x265** if no hardware encoder is available.
 - **Virtual Display Driver:** Recommended: [Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver) by MikeTheTech (IddCx). Add a display mode matching `config.ini` (e.g., `1920x1200 @ 60`).
   - *Note:* Unsigned drivers may require Test Mode (`bcdedit /set testsigning on`, then reboot).
 - **ADB:** Android `platform-tools` (`adb`) on your `PATH`, or located in `ANDROID_HOME` / `%LOCALAPPDATA%\Android\Sdk\platform-tools`.
-- **Building from source (optional):** Visual Studio 2022+ (C++ desktop workload), CMake 3.24+, and FFmpeg with NVENC via vcpkg:
+- **Building from source (optional):** Visual Studio 2022+ (C++ desktop workload), CMake 3.24+, and FFmpeg via vcpkg:
   ```powershell
-  vcpkg install ffmpeg[nvcodec]:x64-windows
+  vcpkg install ffmpeg[nvcodec,amf,qsv,gpl,x264]:x64-windows
   ```
 
 ### Android Tablet
@@ -78,12 +78,13 @@ A virtual monitor on your Windows PC is captured via **DXGI Desktop Duplication*
 
 Starting `usb-display.exe` opens a compact host control window:
 
-- **Display name / Port / Bitrate / Frame rate / Codec:** Main stream settings. *"Display name"* is a substring match against the virtual monitor's device string (same as `monitor_match` in `config.ini`).
-- **Start Stream / Stop Stream:** Pause and resume streaming without quitting.
-- **Save Config:** Writes values back to `config.ini` while preserving your comments and other keys. *(Changes take effect after restarting `usb-display.exe`.)*
-- **Run ADB Check:** Verifies `adb`, the connected device, and the reverse tunnel.
+- **Display / Resolution / Port / Bitrate / Frame rate / Codec / Encoder:** Main stream settings. Pick an attached monitor from the dropdown (with **Refresh**) or type a substring match (`monitor_match` in `config.ini`), choose an encoder backend (`auto`, `nvenc`, `amf`, `qsv`, `mf`, `software`), toggle **Stream PC Audio**, or toggle **Allow LAN / Wi-Fi**.
+- **Start Stream / Stop Stream:** Pause and resume streaming (stopping cleanly disconnects the viewer).
+- **Apply & Save:** Applies edited settings live without restarting `usb-display.exe` and writes them back to `config.ini` while preserving your comments and other keys.
+- **Minimize to Tray:** Hides the control window to the Windows system tray (double-click to restore, right-click for Start/Stop/Exit).
+- **Run ADB Check:** Verifies `adb`, the connected device, the reverse tunnel, viewer APK installation, and pairing token readiness.
 - **Launch Android Viewer:** Opens the tablet app (`scripts\run.ps1 -ViewerOnly`) without starting a second streamer.
-- **Status Bar:** Displays connection status, live FPS and bitrate, and the output of the last script.
+- **Telemetry & Activity Log:** Displays connection status, active encoder backend, live FPS, bitrate, RTT, dropped frames, and scrollable output from scripts and live config updates.
 
 ---
 
@@ -123,12 +124,15 @@ gradle -p android installDebug
 | | `fps` | `60` | Stream/encode frame rate (`1–240`). Never encodes more than this per second |
 | | `bitrate_kbps` | `20000` | Constant bitrate target (`100–200000`) |
 | | `codec` | `h264` | `h264` or `hevc` (tablet must have a matching decoder) |
+| | `encoder` | `auto` | `auto`, `nvenc`, `amf`, `qsv`, `mf`, or `software` (`x264`) |
 | `[display]` | `monitor_match` | `Virtual Display Driver` | Substring of the monitor's device string (`display_name` is also accepted) |
 | | `apply_mode` | `true` | Set `width x height` on the virtual monitor at startup |
 | | `display_hz` | `60` | Refresh rate for the virtual monitor (`24–360`). Applied rate is `max(display_hz, fps)` so a 30 fps stream doesn't slow Windows to 30 Hz |
-| `[net]` | `port` | `27183` | TCP port on `127.0.0.1` (and on the tablet via `adb reverse`) |
+| `[net]` | `port` | `27183` | TCP port (default loopback via `adb reverse`, or LAN when `bind_address` is set) |
+| | `bind_address` | `127.0.0.1` | Bind IP (`127.0.0.1` for USB-only, or `0.0.0.0` / LAN IP for Wi-Fi; enforces pairing token) |
 | | `token_required` | `true` | Require the pairing token (see [Security](#-security)). Leave enabled |
 | `[input]` | `enabled` | `true` | Inject touch, pen, mouse, and keyboard events into Windows |
+| `[audio]` | `enabled` | `true` | Stream Windows desktop audio via WASAPI loopback (PCM16) |
 
 ---
 
@@ -212,11 +216,9 @@ android/                      # Kotlin viewer (MediaCodec, SurfaceView)
 - **GPU Path:** The encoder uses D3D11 hardware frames with BGRA input to match the Desktop Duplication texture format.
 
 ### Known Limitations
-- NVIDIA/NVENC only (no AMD/Intel encoder fallback yet).
-- Single client over USB (`adb`) only: no Wi-Fi mode, no audio, no HDR.
-- Settings saved from the control window require a restart to apply.
-- No palm-rejection tuning yet.
-- The Android package name is still `com.example.usbdisplay` and only debug APKs are built.
+- Single client at a time; no HDR yet.
+- LAN / Wi-Fi mode requires the pairing token but sends TCP traffic unencrypted on your local network (use on trusted LANs only).
+- Android release signing requires providing keystore environment variables (`USB_DISPLAY_KEYSTORE`, `USB_DISPLAY_KEYSTORE_PASSWORD`, `USB_DISPLAY_KEY_ALIAS`, `USB_DISPLAY_KEY_PASSWORD`) during Gradle builds.
 
 ---
 

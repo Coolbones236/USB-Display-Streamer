@@ -14,3 +14,27 @@ $device = Get-AdbDevice -AdbPath $AdbPath -Serial $Serial
 if ($LASTEXITCODE -ne 0) { throw "Could not establish the ADB reverse tunnel on port $Port." }
 Write-Host "Reverse tunnel set: tablet 127.0.0.1:$Port -> PC 127.0.0.1:$Port"
 Write-Host "ADB connected: $($device.Serial)"
+
+$appId = Get-UsbDisplayAppId
+$appPath = & $AdbPath -s $device.Serial shell pm path $appId
+if ($LASTEXITCODE -eq 0 -and $appPath) {
+  Write-Host "Android viewer installed: $appId"
+} else {
+  Write-Warning "Android viewer ($appId) is not installed on $($device.Serial)."
+}
+
+try {
+  $tokenPath = Get-PairingTokenPath
+  if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
+    $content = (Get-Content -LiteralPath $tokenPath -Raw -ErrorAction SilentlyContinue)
+    if ($content -and $content.Trim() -match '^[0-9a-fA-F]{32}$') {
+      Write-Host "Pairing token ready: $tokenPath"
+    } else {
+      Write-Warning "Pairing token file at $tokenPath is invalid and will be regenerated on next launch."
+    }
+  } else {
+    Write-Host "Pairing token not created yet (will be generated automatically on first launch)."
+  }
+} catch {
+  Write-Warning "Could not check pairing token path: $_"
+}
