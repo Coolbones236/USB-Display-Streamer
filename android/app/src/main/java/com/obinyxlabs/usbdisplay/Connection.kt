@@ -125,7 +125,11 @@ class Connection(
 
     private fun waitingMessage(): String = when {
         consecutiveRejections >= 3 ->
-            "Waiting for PC... (rejected: relaunch via script for pairing token/codec)"
+            if (token == null) {
+                "Waiting for PC... (missing pairing token: relaunch via script or enter in Host settings)"
+            } else {
+                "Waiting for PC... (PC closed connection: check PC console for token/codec/display status)"
+            }
         hasConnectedOnce -> "Reconnecting to $host:$port..."
         host != "127.0.0.1" -> "Waiting for PC ($host:$port)..."
         else -> "Waiting for PC..."

@@ -28,8 +28,7 @@ if (-not [int]::TryParse($portText, [ref]$configuredPort)) {
 $port = if ($Port -gt 0) { $Port } else { $configuredPort }
 if ($port -lt 1 -or $port -gt 65535) { throw "Config [net] port must be in range 1..65535." }
 
-$tokenRequiredText = (Get-IniValue -Path $Config -Section "net" -Key "token_required" -Default "true").ToLowerInvariant()
-$tokenRequired = ($tokenRequiredText -ne "false" -and $tokenRequiredText -ne "0")
+$tokenRequired = Test-PairingTokenRequired -ConfigPath $Config
 $pairingToken = if ($tokenRequired) { Get-OrCreatePairingToken } else { "" }
 
 $streamerConfig = $Config
@@ -53,11 +52,7 @@ try {
 
   $appPath = & $adbPath -s $device.Serial shell pm path $appId
   if ($LASTEXITCODE -eq 0 -and $appPath) {
-    $startArgs = @("-s", $device.Serial, "shell", "am", "start", "-n", "$appId/.MainActivity", "--ei", "port", "$port")
-    if ($pairingToken) { $startArgs += @("--es", "token", $pairingToken) }
-    if ($HostAddress) { $startArgs += @("--es", "host", $HostAddress) }
-    & $adbPath @startArgs
-    if ($LASTEXITCODE -ne 0) { throw "Could not launch the USB Display app on the tablet." }
+    Start-UsbDisplayApp -AdbPath $adbPath -Serial $device.Serial -Port $port -PairingToken $pairingToken -HostAddress $HostAddress -AppId $appId
   } else {
     Write-Warning "USB Display app ($appId) is not installed; install and open it on the tablet."
   }

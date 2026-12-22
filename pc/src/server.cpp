@@ -310,6 +310,9 @@ void Server::acceptLoop() {
     std::memcpy(&h, hb, sizeof h);
     if (h.magic != proto::kMagic || h.type != proto::HELLO ||
         (h.length != 7 && h.length != 7 + auth::kTokenBytes)) {
+      std::printf("[net] rejected client: invalid HELLO header (magic=0x%04x type=0x%02x len=%u)\n",
+                  static_cast<unsigned>(h.magic), static_cast<unsigned>(h.type),
+                  static_cast<unsigned>(h.length));
       closeClient(c);
       continue;
     }
@@ -321,24 +324,43 @@ void Server::acceptLoop() {
     std::memcpy(&refreshHz, hello.data() + 4, 2);
     const uint8_t codecMask = hello[6];
     if (!screenWidth || !screenHeight || !refreshHz || !codecMask || (codecMask & ~0x03)) {
+      std::printf("[net] rejected client: invalid HELLO parameters (%ux%u@%u mask=0x%02x)\n",
+                  static_cast<unsigned>(screenWidth), static_cast<unsigned>(screenHeight),
+                  static_cast<unsigned>(refreshHz), static_cast<unsigned>(codecMask));
       closeClient(c);
       continue;
     }
     {
       std::lock_guard<std::mutex> l(authMu_);
       if (tokenRequired_) {
+        const bool hasToken = h.length == 7 + auth::kTokenBytes;
         const bool hasValidToken =
-            h.length == 7 + auth::kTokenBytes &&
+            hasToken &&
             auth::constantTimeEqual(hello.data() + 7, expectedToken_.data(), auth::kTokenBytes);
         if (!hasValidToken) {
-          std::printf("[net] rejected client: missing or wrong pairing token\n");
+          std::printf("[net] rejected client: %s pairing token (relaunch tablet app via script)\n",
+                      hasToken ? "wrong" : "missing");
           closeClient(c);
           continue;
         }
       }
     }
     auto cfg = makeConfig ? makeConfig() : std::vector<uint8_t>{};
+    if (cfg.empty() && makeConfig) {
+      // Display/capture/encoder startup can take a couple of seconds; wait briefly
+      // rather than immediately dropping an already-authenticated tablet.
+      const auto readyDeadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+      while (running_ && cfg.empty() && std::chrono::steady_clock::now() < readyDeadline) {
+        Sleep(50);
+        cfg = makeConfig();
+      }
+    }
     if (cfg.empty()) {
+      if (running_) {
+        std::printf(
+            "[net] streamer not ready yet (waiting for display/capture/encoder); closing connection\n");
+      }
       closeClient(c);
       continue;
     }

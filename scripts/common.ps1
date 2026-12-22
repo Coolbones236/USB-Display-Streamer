@@ -157,6 +157,17 @@ function Get-AdbDevice {
   return $connected[0]
 }
 
+function Test-PairingTokenRequired {
+  param(
+    [Parameter(Mandatory)][string]$ConfigPath
+  )
+
+  $tokenRequiredText = (Get-IniValue -Path $ConfigPath -Section "net" -Key "token_required" -Default "true").ToLowerInvariant()
+  $tokenRequired = ($tokenRequiredText -ne "false" -and $tokenRequiredText -ne "0")
+  $bindAddress = Get-IniValue -Path $ConfigPath -Section "net" -Key "bind_address" -Default "127.0.0.1"
+  return $tokenRequired -or ($bindAddress -and $bindAddress -ne "127.0.0.1")
+}
+
 function Get-PairingTokenPath {
   if (-not $env:LOCALAPPDATA) {
     throw "LOCALAPPDATA is not set; cannot resolve pairing token path."
@@ -176,7 +187,18 @@ function Get-OrCreatePairingToken {
     if ($existing) {
       $trimmed = $existing.Trim()
       if ($trimmed -match '^[0-9a-fA-F]{32}$') {
-        return $trimmed.ToLowerInvariant()
+        $normalized = $trimmed.ToLowerInvariant()
+        # Rewrite without BOM if the file started with a UTF-8/UTF-16 BOM so C++ reads the same token.
+        $rawBytes = [IO.File]::ReadAllBytes($TokenPath)
+        $hasUtf8Bom = $rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF
+        $hasUtf16Bom = $rawBytes.Length -ge 2 -and (
+          ($rawBytes[0] -eq 0xFF -and $rawBytes[1] -eq 0xFE) -or
+          ($rawBytes[0] -eq 0xFE -and $rawBytes[1] -eq 0xFF)
+        )
+        if ($hasUtf8Bom -or $hasUtf16Bom) {
+          [IO.File]::WriteAllText($TokenPath, "$normalized`n", [System.Text.UTF8Encoding]::new($false))
+        }
+        return $normalized
       }
     }
   }
@@ -196,6 +218,49 @@ function Get-OrCreatePairingToken {
   $hex = ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
   [IO.File]::WriteAllText($TokenPath, "$hex`n", [System.Text.UTF8Encoding]::new($false))
   return $hex
+}
+
+function Start-UsbDisplayApp {
+  param(
+    [Parameter(Mandatory)][string]$AdbPath,
+    [Parameter(Mandatory)][string]$Serial,
+    [Parameter(Mandatory)][int]$Port,
+    [string]$PairingToken = "",
+    [string]$HostAddress = "",
+    [string]$AppId = ""
+  )
+
+  if (-not $AppId) { $AppId = Get-UsbDisplayAppId }
+  $targetHost = if ($HostAddress -and $HostAddress.Trim()) { $HostAddress.Trim() } else { "127.0.0.1" }
+
+  # Force-stop any running instance (-S) and pass clear-top/single-top so Android
+  # always delivers the fresh port, host, and pairing token extras instead of
+  # bringing an older launcher task to the front and dropping extras.
+  $startArgs = @(
+    "-s", $Serial, "shell", "am", "start",
+    "-S", "--activity-clear-top", "--activity-single-top",
+    "-n", "$AppId/.MainActivity",
+    "--ei", "port", "$Port",
+    "--es", "host", $targetHost
+  )
+  if ($PairingToken) { $startArgs += @("--es", "token", $PairingToken) }
+
+  $prevErrorAction = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $amOutput = & $AdbPath @startArgs 2>&1
+    $exitCode = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevErrorAction
+  }
+
+  if ($amOutput) {
+    $amOutput | ForEach-Object { Write-Host $_ }
+  }
+  $outputText = ($amOutput | Out-String)
+  if ($exitCode -ne 0 -or $outputText -match '(?m)^(Error|Exception)\b') {
+    throw "Could not launch the USB Display app ($AppId) on the tablet."
+  }
 }
 
 function Invoke-AdbSessionCleanup {

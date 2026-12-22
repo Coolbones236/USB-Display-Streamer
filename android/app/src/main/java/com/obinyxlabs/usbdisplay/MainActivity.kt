@@ -29,6 +29,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -146,6 +147,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         val host = resolveHost(newIntent)
         val port = resolvePort(newIntent)
         val token = resolvePairingToken(newIntent)
+        state = "Waiting for PC..."
         conn.updateEndpoint(host, port, token)
         updateHostButtonLabel()
         if (activityResumed) reconnect()
@@ -522,8 +524,19 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setSingleLine(true)
         }
+        val savedToken = prefs.getString("pairing_token", "") ?: ""
+        val tokenInput = EditText(this).apply {
+            hint = "32-hex pairing token"
+            setText(savedToken)
+            typeface = Typeface.MONOSPACE
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
         container.addView(hostInput)
         container.addView(portInput)
+        container.addView(tokenInput)
 
         AlertDialog.Builder(this)
             .setTitle("PC Connection Target")
@@ -532,8 +545,30 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 val newHost = hostInput.text.toString().trim().ifBlank { "127.0.0.1" }
                 val newPort = portInput.text.toString().trim().toIntOrNull()
                     ?.takeIf { it in 1..65535 } ?: conn.currentPort
-                prefs.edit().putString("host", newHost).putInt("port", newPort).apply()
-                conn.updateEndpoint(newHost, newPort, resolvePairingToken(null))
+                val tokenText = tokenInput.text.toString().trim()
+                val editor = prefs.edit().putString("host", newHost).putInt("port", newPort)
+                val updatedToken = when {
+                    tokenText.isEmpty() -> {
+                        editor.remove("pairing_token")
+                        null
+                    }
+                    else -> {
+                        val parsed = Protocol.parseHexToken(tokenText)
+                        if (parsed != null) {
+                            editor.putString("pairing_token", tokenText.lowercase())
+                            parsed
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "Invalid pairing token (must be 32 hex chars); keeping previous token",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            resolvePairingToken(null)
+                        }
+                    }
+                }
+                editor.apply()
+                conn.updateEndpoint(newHost, newPort, updatedToken)
                 updateHostButtonLabel()
                 reconnect()
             }

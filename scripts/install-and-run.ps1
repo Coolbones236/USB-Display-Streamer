@@ -3,6 +3,7 @@ param(
   [string]$Serial = "",
   [int]$Port = 0,
   [string]$ApkPath = "",
+  [string]$HostAddress = "",
   [switch]$SkipApkInstall
 )
 
@@ -28,8 +29,7 @@ if (-not [int]::TryParse($configuredPort, [ref]$parsedPort)) {
 if ($Port -eq 0) { $Port = $parsedPort }
 if ($Port -lt 1 -or $Port -gt 65535) { throw "Port must be in range 1..65535." }
 
-$tokenRequiredText = (Get-IniValue -Path $Config -Section "net" -Key "token_required" -Default "true").ToLowerInvariant()
-$tokenRequired = ($tokenRequiredText -ne "false" -and $tokenRequiredText -ne "0")
+$tokenRequired = Test-PairingTokenRequired -ConfigPath $Config
 $pairingToken = if ($tokenRequired) { Get-OrCreatePairingToken } else { "" }
 
 $adbPath = Resolve-AdbPath
@@ -89,10 +89,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "ADB could not install the APK (exit code $LASTEXITCODE)." }
   }
 
-  $startArgs = @("-s", $device.Serial, "shell", "am", "start", "-n", "$appId/.MainActivity", "--ei", "port", "$Port")
-  if ($pairingToken) { $startArgs += @("--es", "token", $pairingToken) }
-  & $adbPath @startArgs
-  if ($LASTEXITCODE -ne 0) { throw "Could not launch the USB Display app on the tablet." }
+  $appPath = & $adbPath -s $device.Serial shell pm path $appId
+  if ($LASTEXITCODE -eq 0 -and $appPath) {
+    Start-UsbDisplayApp -AdbPath $adbPath -Serial $device.Serial -Port $Port -PairingToken $pairingToken -HostAddress $HostAddress -AppId $appId
+  } else {
+    Write-Warning "USB Display app ($appId) is not installed; place app-debug.apk next to launch.bat or install it on the tablet."
+  }
 
   Write-Host "Starting streamer with config: $streamerConfig"
   Push-Location $releaseRoot

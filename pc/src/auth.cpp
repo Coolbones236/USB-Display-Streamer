@@ -48,7 +48,14 @@ std::string defaultTokenPath() {
 }
 
 bool parseHexToken(const std::string& text, Token& out) {
-  const std::string cleaned = trim(text);
+  std::string input = text;
+  if (input.size() >= 3 &&
+      static_cast<unsigned char>(input[0]) == 0xEF &&
+      static_cast<unsigned char>(input[1]) == 0xBB &&
+      static_cast<unsigned char>(input[2]) == 0xBF) {
+    input.erase(0, 3);
+  }
+  const std::string cleaned = trim(std::move(input));
   if (cleaned.size() != kTokenHexLength) return false;
   Token parsed{};
   for (std::size_t i = 0; i < kTokenBytes; ++i) {

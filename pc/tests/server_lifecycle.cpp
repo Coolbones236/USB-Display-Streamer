@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <vector>
 
@@ -78,6 +79,18 @@ int main() {
     std::filesystem::remove(tokenPath);
     return 11;
   }
+  // Verify UTF-8 BOM-prefixed token files are accepted without regenerating a new token.
+  {
+    std::ofstream bomFile(tokenPath, std::ios::out | std::ios::trunc | std::ios::binary);
+    bomFile << "\xEF\xBB\xBF" << hex1 << "\r\n";
+  }
+  auth::Token fromBom{};
+  std::string hexBom;
+  if (!auth::loadOrCreateToken(tokenPath.string(), fromBom, hexBom, authError) ||
+      hexBom != hex1 || !auth::constantTimeEqual(created.data(), fromBom.data(), auth::kTokenBytes)) {
+    std::filesystem::remove(tokenPath);
+    return 16;
+  }
   std::filesystem::remove(tokenPath);
 
   WSADATA wsa{};
@@ -89,7 +102,10 @@ int main() {
   Server server(port, stats);
   server.setAuthToken(created, true);
   std::atomic<bool> ready{false};
-  server.makeConfig = [] { return std::vector<uint8_t>(13, 0); };
+  std::atomic<bool> streamReady{false};
+  server.makeConfig = [&] {
+    return streamReady.load() ? std::vector<uint8_t>(13, 0) : std::vector<uint8_t>{};
+  };
   server.onClientReady = [&] { ready = true; };
   if (!server.start()) { WSACleanup(); return 3; }
 
@@ -116,9 +132,14 @@ int main() {
     if (!rejected || ready.load()) { server.stop(); WSACleanup(); return 15; }
   }
 
-  // 4. Client with valid pairing token must connect and disconnect cleanly on server.stop().
+  // 4. Client with valid pairing token waits briefly for stream readiness, connects,
+  //    and disconnects cleanly on server.stop().
+  std::thread markReady([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    streamReady = true;
+  });
   SOCKET client = connectLoopback(port);
-  if (client == INVALID_SOCKET) { server.stop(); WSACleanup(); return 4; }
+  if (client == INVALID_SOCKET) { markReady.join(); server.stop(); WSACleanup(); return 4; }
   std::vector<uint8_t> hello = {0x80, 0x07, 0x38, 0x04, 60, 0, 1};
   hello.insert(hello.end(), created.begin(), created.end());
   sendFrame(client, proto::makeFrame(proto::HELLO, 0, 0, hello.data(), (uint32_t)hello.size()));
@@ -126,6 +147,7 @@ int main() {
   const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (!ready && std::chrono::steady_clock::now() < readyDeadline)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  markReady.join();
   if (!ready) {
     closesocket(client);
     server.stop();
