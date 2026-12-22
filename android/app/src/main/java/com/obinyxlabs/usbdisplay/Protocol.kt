@@ -6,6 +6,10 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /** Keep in sync with docs/protocol.md and pc/src/protocol.h. All integers little-endian. */
 object Protocol {
@@ -21,7 +25,14 @@ object Protocol {
     const val PONG = 0x05
     const val REQ_IDR = 0x06
     const val REJECT = 0x07
+    const val ENC_FRAME = 0x08
+    const val CRYPTO_INIT = 0x09
     const val TOUCH = 0x10
+
+    const val FLAG_HELLO_CRYPTO = 1
+    const val CIPHER_AES_128_GCM = 1
+    const val CRYPTO_SALT_BYTES = 12
+    const val GCM_TAG_BITS = 128
 
     const val ERR_BAD_TOKEN = 1
     const val ERR_CODEC_MISMATCH = 2
@@ -75,12 +86,51 @@ object Protocol {
 
     class Header(val type: Int, val flags: Int, val length: Int, val ptsUs: Long)
 
-    fun writeFrame(out: OutputStream, type: Int, flags: Int, ptsUs: Long, payload: ByteArray) {
+    fun encodeFrame(type: Int, flags: Int, ptsUs: Long, payload: ByteArray): ByteArray {
         val b = ByteBuffer.allocate(HEADER_SIZE + payload.size).order(ByteOrder.LITTLE_ENDIAN)
         b.putShort(MAGIC.toShort()).put(type.toByte()).put(flags.toByte())
         b.putInt(payload.size).putLong(ptsUs).put(payload)
-        out.write(b.array())
+        return b.array()
+    }
+
+    fun writeFrame(out: OutputStream, type: Int, flags: Int, ptsUs: Long, payload: ByteArray) {
+        out.write(encodeFrame(type, flags, ptsUs, payload))
         out.flush()
+    }
+
+    fun deriveSessionKey(token: ByteArray, salt: ByteArray): ByteArray {
+        require(token.size == TOKEN_BYTES && salt.size == CRYPTO_SALT_BYTES) {
+            "invalid token or salt size"
+        }
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(token)
+        md.update(salt)
+        return md.digest().copyOf(TOKEN_BYTES)
+    }
+
+    fun buildGcmNonce(direction: Int, counter: Long): ByteArray =
+        ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .put(direction.toByte()).put(0).put(0).put(0)
+            .putLong(counter).array()
+
+    fun aesGcmEncrypt(key: ByteArray, direction: Int, counter: Long, plain: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(key, "AES"),
+            GCMParameterSpec(GCM_TAG_BITS, buildGcmNonce(direction, counter))
+        )
+        return cipher.doFinal(plain)
+    }
+
+    fun aesGcmDecrypt(key: ByteArray, direction: Int, counter: Long, cipherAndTag: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(key, "AES"),
+            GCMParameterSpec(GCM_TAG_BITS, buildGcmNonce(direction, counter))
+        )
+        return cipher.doFinal(cipherAndTag)
     }
 
     /** Returns null on EOF. Throws on a corrupt stream (caller drops the connection). */

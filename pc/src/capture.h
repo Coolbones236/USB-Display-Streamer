@@ -12,6 +12,8 @@ class Capture {
   // Waits up to timeoutMs for a new frame. On success `tex` is the desktop image
   // (valid until releaseFrame()). Returns 1 = new frame, 0 = timeout, -1 = fatal (re-init needed).
   int acquire(UINT timeoutMs, ID3D11Texture2D** tex);
+  // Populates `lastFrame_` via GDI BitBlt when the virtual display is idle on connect.
+  bool captureBaselineFromGdi(const RECT& monitorRect);
   void releaseFrame();
   ID3D11Texture2D* lastFrame() const { return lastFrame_.Get(); }
 

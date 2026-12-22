@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -53,8 +54,10 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     private lateinit var pill: Button
     private lateinit var modeButton: Button
     private lateinit var audioButton: Button
+    private lateinit var orientationButton: Button
     private lateinit var hostButton: Button
     private lateinit var connectionButton: Button
+    private var orientationMode = 0  // 0 = Landscape, 1 = Auto, 2 = Portrait
     private lateinit var hudExpanded: LinearLayout
     private lateinit var hudCollapsed: Button
     private lateinit var hudStatus: TextView
@@ -128,6 +131,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         input = InputSender(conn, mouseCursor::updatePosition)
 
         buildControls()
+        applyOrientationMode(getSharedPreferences("usb_display", Context.MODE_PRIVATE).getInt("orientation_mode", 0), save = false)
         setContentView(root)
         root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
@@ -247,13 +251,42 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         return super.dispatchTouchEvent(event)
     }
 
-    // Volume keys toggle the diagnostics overlay (a touch gesture would be forwarded to Windows).
+    // Volume keys toggle the diagnostics overlay; physical/Bluetooth keyboards forward directly.
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             statsVisible = !statsVisible
             return true
         }
+        if (forwardHardwareKey(keyCode, event, down = true)) return true
         return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (forwardHardwareKey(keyCode, event, down = false)) return true
+        return super.onKeyUp(keyCode, event)
+    }
+
+    private fun forwardHardwareKey(keyCode: Int, event: KeyEvent, down: Boolean): Boolean {
+        if (!::input.isInitialized || !input.forwardingEnabled) return false
+        if (event.deviceId <= 0 || keyboardVisible) return false
+        if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_HOME ||
+            keyCode == KeyEvent.KEYCODE_POWER || keyCode == KeyEvent.KEYCODE_APP_SWITCH ||
+            keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            return false
+        }
+        val vk = androidKeyToWindows(keyCode)
+        if (vk != null) {
+            input.sendKey(vk, down)
+            return true
+        }
+        if (down) {
+            val codePoint = event.unicodeChar
+            if (codePoint != 0) {
+                Character.toChars(codePoint).forEach(input::sendUnicode)
+                return true
+            }
+        }
+        return false
     }
 
     private fun goImmersive() {
@@ -425,6 +458,10 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             audioButton.text = if (audioPlayer.muted) "Audio: OFF" else "Audio: ON"
         }
         controls.addView(audioButton)
+        orientationButton = button("Rotate: Landscape") {
+            applyOrientationMode((orientationMode + 1) % 3, save = true)
+        }
+        controls.addView(orientationButton)
         hostButton = button("Host: USB (127.0.0.1)") { showHostDialog() }
         updateHostButtonLabel()
         controls.addView(hostButton)
@@ -508,6 +545,26 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 }
                 else -> true
             }
+        }
+    }
+
+    private fun applyOrientationMode(mode: Int, save: Boolean) {
+        orientationMode = mode.coerceIn(0, 2)
+        requestedOrientation = when (orientationMode) {
+            1 -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            2 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        if (::orientationButton.isInitialized) {
+            orientationButton.text = when (orientationMode) {
+                1 -> "Rotate: Auto"
+                2 -> "Rotate: Portrait"
+                else -> "Rotate: Landscape"
+            }
+        }
+        if (save) {
+            getSharedPreferences("usb_display", Context.MODE_PRIVATE)
+                .edit().putInt("orientation_mode", orientationMode).commit()
         }
     }
 

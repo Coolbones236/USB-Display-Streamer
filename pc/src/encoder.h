@@ -28,6 +28,8 @@ class Encoder {
   // Converts `src` (BGRA desktop texture) to NV12 and encodes it.
   // Calls `sink` for each resulting packet. Returns false on a fatal error.
   bool encode(ID3D11Texture2D* src, uint64_t ptsUs, const std::function<void(EncodedPacket&&)>& sink);
+  // Adjusts target bitrate dynamically for adaptive streaming without rebuilding the encoder.
+  void setBitrate(int bitrateKbps);
   void requestKeyframe() { forceIdr_ = true; }
   bool keyframePending() const { return forceIdr_.load(); }
   const std::string& activeBackend() const { return activeBackend_; }

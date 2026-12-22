@@ -18,6 +18,7 @@ struct StreamConfig {
   std::string codec = "h264";
   std::string encoder = "auto";
   bool audioEnabled = true;
+  bool matchTabletMode = false;
 };
 
 // Reads the supported stream settings from config.ini. Unrecognized settings are ignored.

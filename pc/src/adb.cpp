@@ -1,6 +1,7 @@
 #include "adb.h"
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <sstream>
 #include <thread>
@@ -8,8 +9,14 @@
 
 namespace adb {
 
+static std::atomic<bool> g_cancelled{false};
+
+void cancelPending() { g_cancelled.store(true, std::memory_order_release); }
+
 // Runs a command hidden, captures output, and bounds execution even when the child stalls.
-static bool run(const std::string& cmd, std::string& out, int timeoutSeconds = 5) {
+static bool run(const std::string& cmd, std::string& out, int timeoutSeconds = 5,
+                bool allowDuringShutdown = false) {
+  if (!allowDuringShutdown && g_cancelled.load(std::memory_order_acquire)) return false;
   SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
   HANDLE rd = nullptr, wr = nullptr;
   if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
@@ -50,10 +57,11 @@ static bool run(const std::string& cmd, std::string& out, int timeoutSeconds = 5
       }
     }
     if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
-    if (std::chrono::steady_clock::now() >= deadline) {
+    if ((!allowDuringShutdown && g_cancelled.load(std::memory_order_acquire)) ||
+        std::chrono::steady_clock::now() >= deadline) {
       timedOut = true;
       TerminateProcess(pi.hProcess, ERROR_TIMEOUT);
-      WaitForSingleObject(pi.hProcess, 1000);
+      WaitForSingleObject(pi.hProcess, 500);
       break;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -221,7 +229,7 @@ bool removeReverse(int port, const std::string& serial) {
   std::string out;
   return run(quoteArg(adbExe) + " -s " + quoteArg(serial) +
                  " reverse --remove tcp:" + std::to_string(port),
-             out);
+             out, 2, true);
 }
 
 bool isAppInstalled(const std::string& serial, const std::string& appId) {

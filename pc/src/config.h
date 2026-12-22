@@ -7,6 +7,7 @@ struct Config {
   std::string encoder = "auto";  // auto, nvenc, amf, qsv, mf, software
   std::string monitorMatch = "Virtual Display Driver";
   bool applyMode = true;
+  bool matchTabletMode = false;
   int displayHz = 60;
   int port = 27183;
   std::string bindAddress = "127.0.0.1";

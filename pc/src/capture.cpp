@@ -1,4 +1,5 @@
 #include "capture.h"
+#include <algorithm>
 
 using Microsoft::WRL::ComPtr;
 
@@ -91,6 +92,73 @@ int Capture::acquire(UINT timeoutMs, ID3D11Texture2D** tex) {
   ctx_->CopyResource(lastFrame_.Get(), t.Get());
   *tex = t.Detach();  // caller must Release() after use
   return 1;
+}
+
+bool Capture::captureBaselineFromGdi(const RECT& monitorRect) {
+  if (!dev_ || w_ <= 0 || h_ <= 0) return false;
+  HDC screenDc = GetDC(nullptr);
+  if (!screenDc) return false;
+  HDC memDc = CreateCompatibleDC(screenDc);
+  if (!memDc) {
+    ReleaseDC(nullptr, screenDc);
+    return false;
+  }
+
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = w_;
+  bmi.bmiHeader.biHeight = -h_;  // top-down BGRA
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+
+  void* bits = nullptr;
+  HBITMAP bmp = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!bmp || !bits) {
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, screenDc);
+    return false;
+  }
+
+  HGDIOBJ oldObj = SelectObject(memDc, bmp);
+  const int srcW = std::max<int>(1, static_cast<int>(monitorRect.right - monitorRect.left));
+  const int srcH = std::max<int>(1, static_cast<int>(monitorRect.bottom - monitorRect.top));
+  BOOL bltOk = FALSE;
+  if (srcW == w_ && srcH == h_) {
+    bltOk = BitBlt(memDc, 0, 0, w_, h_, screenDc, monitorRect.left, monitorRect.top,
+                   SRCCOPY | CAPTUREBLT);
+  } else {
+    SetStretchBltMode(memDc, HALFTONE);
+    bltOk = StretchBlt(memDc, 0, 0, w_, h_, screenDc, monitorRect.left, monitorRect.top,
+                       srcW, srcH, SRCCOPY | CAPTUREBLT);
+  }
+
+  bool ok = false;
+  if (bltOk) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(w_);
+    desc.Height = static_cast<UINT>(h_);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    D3D11_SUBRESOURCE_DATA initData{};
+    initData.pSysMem = bits;
+    initData.SysMemPitch = static_cast<UINT>(w_) * 4;
+    ComPtr<ID3D11Texture2D> baseline;
+    if (SUCCEEDED(dev_->CreateTexture2D(&desc, &initData, &baseline))) {
+      lastFrame_ = baseline;
+      ok = true;
+    }
+  }
+
+  SelectObject(memDc, oldObj);
+  DeleteObject(bmp);
+  DeleteDC(memDc);
+  ReleaseDC(nullptr, screenDc);
+  return ok;
 }
 
 void Capture::releaseFrame() {

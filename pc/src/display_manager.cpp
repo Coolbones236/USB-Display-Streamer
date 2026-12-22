@@ -1,6 +1,8 @@
 #include "display_manager.h"
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
+#include <limits>
 
 namespace display {
 
@@ -71,6 +73,89 @@ bool applyMode(const MonitorInfo& m, int width, int height, int hz) {
     return tryApply(static_cast<int>(current.dmDisplayFrequency));
   }
   return false;
+}
+
+bool applyBestMode(const MonitorInfo& m, int desiredW, int desiredH, int desiredHz,
+                   int& appliedW, int& appliedH, int& appliedHz) {
+  appliedW = std::max(2, static_cast<int>(m.rect.right - m.rect.left));
+  appliedH = std::max(2, static_cast<int>(m.rect.bottom - m.rect.top));
+  appliedHz = m.refreshHz > 0 ? m.refreshHz : 60;
+  if (desiredW <= 0 || desiredH <= 0) return false;
+  if (desiredHz <= 0) desiredHz = 60;
+
+  if (applyMode(m, desiredW, desiredH, desiredHz)) {
+    DEVMODEW now{};
+    now.dmSize = sizeof now;
+    if (EnumDisplaySettingsW(m.gdiName.c_str(), ENUM_CURRENT_SETTINGS, &now)) {
+      appliedW = static_cast<int>(now.dmPelsWidth);
+      appliedH = static_cast<int>(now.dmPelsHeight);
+      appliedHz = now.dmDisplayFrequency > 0 ? static_cast<int>(now.dmDisplayFrequency) : desiredHz;
+    } else {
+      appliedW = desiredW;
+      appliedH = desiredH;
+      appliedHz = desiredHz;
+    }
+    return true;
+  }
+
+  const double targetAspect = static_cast<double>(desiredW) / static_cast<double>(desiredH);
+  double bestScore = (std::numeric_limits<double>::max)();
+  int bestW = 0, bestH = 0, bestHz = 0;
+
+  DEVMODEW mode{};
+  mode.dmSize = sizeof mode;
+  for (DWORD idx = 0; EnumDisplaySettingsW(m.gdiName.c_str(), idx, &mode); ++idx) {
+    if (mode.dmBitsPerPel != 32 || mode.dmPelsWidth < 640 || mode.dmPelsHeight < 480) continue;
+    if ((mode.dmPelsWidth & 1) || (mode.dmPelsHeight & 1)) continue;
+    const int mw = static_cast<int>(mode.dmPelsWidth);
+    const int mh = static_cast<int>(mode.dmPelsHeight);
+    const int mhz = mode.dmDisplayFrequency > 0 ? static_cast<int>(mode.dmDisplayFrequency) : 60;
+    const double aspect = static_cast<double>(mw) / static_cast<double>(mh);
+    const double aspectErr = std::abs(aspect - targetAspect);
+    const double sizeErr =
+        std::abs(static_cast<double>(mw - desiredW)) / static_cast<double>(desiredW) +
+        std::abs(static_cast<double>(mh - desiredH)) / static_cast<double>(desiredH);
+    const double hzErr =
+        std::abs(static_cast<double>(mhz - desiredHz)) / static_cast<double>(std::max(1, desiredHz));
+    // Strongly prioritize matching the tablet's aspect ratio (minimal letterboxing), then size, then Hz.
+    const double score = aspectErr * 10.0 + sizeErr * 2.0 + hzErr * 0.25;
+    if (score < bestScore) {
+      bestScore = score;
+      bestW = mw;
+      bestH = mh;
+      bestHz = mhz;
+    }
+  }
+
+  if (bestW > 0 && bestH > 0 && applyMode(m, bestW, bestH, bestHz)) {
+    appliedW = bestW;
+    appliedH = bestH;
+    appliedHz = bestHz;
+    return true;
+  }
+  return false;
+}
+
+bool hasMonitorGap(const MonitorInfo& target, std::string& warning) {
+  warning.clear();
+  const auto all = list();
+  int others = 0;
+  for (const auto& other : all) {
+    if (!other.attached || other.gdiName == target.gdiName) continue;
+    ++others;
+    const bool touchesHoriz =
+        (target.rect.left == other.rect.right || target.rect.right == other.rect.left) &&
+        target.rect.bottom > other.rect.top && target.rect.top < other.rect.bottom;
+    const bool touchesVert =
+        (target.rect.top == other.rect.bottom || target.rect.bottom == other.rect.top) &&
+        target.rect.right > other.rect.left && target.rect.left < other.rect.right;
+    if (touchesHoriz || touchesVert) return false;
+  }
+  if (others == 0) return false;
+  warning = "Virtual monitor (" + std::to_string(target.rect.left) + "," +
+            std::to_string(target.rect.top) + ") has a gap from your other display(s); open "
+            "Windows Display Settings to snap it flush for easy window dragging.";
+  return true;
 }
 
 }  // namespace display

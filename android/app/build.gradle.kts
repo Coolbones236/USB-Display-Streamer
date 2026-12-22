@@ -52,4 +52,8 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 
-// No third-party dependencies on purpose: platform APIs only.
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+}
+
+// No runtime third-party dependencies on purpose: platform APIs only.

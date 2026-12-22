@@ -12,9 +12,13 @@ constexpr size_t kHeaderSize = 16;
 enum Type : uint8_t {
   HELLO = 0x01, CONFIG = 0x02, VIDEO = 0x03,
   PING = 0x04, PONG = 0x05, REQ_IDR = 0x06, REJECT = 0x07,
+  ENC_FRAME = 0x08, CRYPTO_INIT = 0x09,
   TOUCH = 0x10, SCROLL = 0x11, KEY = 0x12, TOUCH_EXT = 0x14,
   CURSOR = 0x20, AUDIO = 0x21,
 };
+
+enum HelloFlags : uint8_t { FLAG_HELLO_CRYPTO = 1 };
+enum CryptoCipher : uint8_t { CIPHER_AES_128_GCM = 1 };
 
 enum RejectCode : uint8_t {
   ERR_BAD_TOKEN = 1,

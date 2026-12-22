@@ -24,6 +24,13 @@
 
 using Clock = std::chrono::steady_clock;
 static std::atomic<bool> g_run{true};
+static std::atomic<bool> g_shutdownComplete{false};
+
+static void sleepInterruptible(int totalMs) {
+  for (int elapsed = 0; elapsed < totalMs && g_run.load(std::memory_order_acquire); elapsed += 50) {
+    Sleep(50);
+  }
+}
 
 static uint64_t nowUs() {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
@@ -65,16 +72,39 @@ static std::string findLocalApk() {
 int main(int argc, char** argv) {
   std::string cfgPath = "config.ini";
   bool explicitConfig = false;
+  bool startMinimized = false;
   std::string requestedSerial;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--list")) { printMonitors(); return 0; }
+    if (!std::strcmp(argv[i], "--minimized")) { startMinimized = true; continue; }
     if (!std::strcmp(argv[i], "--config") && i + 1 < argc) {
       cfgPath = argv[++i];
       explicitConfig = true;
     }
     if (!std::strcmp(argv[i], "--serial") && i + 1 < argc) requestedSerial = argv[++i];
   }
-  // Single-instance plug-and-play: if already running (even in tray), restore it and exit.
+  // Enforce strictly one active instance via an OS-level named mutex so a second launch
+  // focuses the existing window instead of spawning a duplicate or colliding on the TCP port.
+  HANDLE instanceMutex =
+      CreateMutexW(nullptr, TRUE, L"Local\\ObinyxLabs.UsbDisplayStreamer.SingleInstance");
+  if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    for (int i = 0; i < 10; ++i) {
+      if (gui_win32::focusExistingWindow()) break;
+      Sleep(50);
+    }
+    CloseHandle(instanceMutex);
+    return 0;
+  }
+  struct MutexGuard {
+    HANDLE h = nullptr;
+    ~MutexGuard() {
+      if (h) {
+        ReleaseMutex(h);
+        CloseHandle(h);
+      }
+    }
+  } instanceGuard{instanceMutex};
+
   if (gui_win32::focusExistingWindow()) return 0;
 
   if (!explicitConfig) {
@@ -97,7 +127,7 @@ int main(int argc, char** argv) {
   }
   StreamConfig streamConfig{cfg.monitorMatch, cfg.width, cfg.height, cfg.port, cfg.bindAddress,
                             cfg.bitrateKbps, cfg.fps, cfg.hevc ? "hevc" : "h264", cfg.encoder,
-                            cfg.audioEnabled};
+                            cfg.audioEnabled, cfg.matchTabletMode};
   if (!readStreamConfig(cfgPath, streamConfig, configError) &&
       configError.find("cannot open config file") != 0) {
     std::fprintf(stderr, "[cfg] %s\n", configError.c_str());
@@ -113,8 +143,21 @@ int main(int argc, char** argv) {
   cfg.hevc = streamConfig.codec == "hevc";
   cfg.encoder = streamConfig.encoder;
   cfg.audioEnabled = streamConfig.audioEnabled;
+  cfg.matchTabletMode = streamConfig.matchTabletMode;
 
-  SetConsoleCtrlHandler([](DWORD) -> BOOL { g_run = false; return TRUE; }, TRUE);
+  SetConsoleCtrlHandler(
+      [](DWORD ctrlType) -> BOOL {
+        g_run.store(false, std::memory_order_release);
+        adb::cancelPending();
+        if (ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_LOGOFF_EVENT ||
+            ctrlType == CTRL_SHUTDOWN_EVENT) {
+          for (int i = 0; i < 40 && !g_shutdownComplete.load(std::memory_order_acquire); ++i) {
+            Sleep(50);
+          }
+        }
+        return TRUE;
+      },
+      TRUE);
   // Per-monitor DPI awareness so monitor rects and injected coordinates are real pixels.
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -179,6 +222,9 @@ int main(int argc, char** argv) {
   std::atomic<bool> audioEnabledFlag{cfg.audioEnabled};
   std::atomic<int> requestedCodecOverride{-1};  // -1 none, 0 h264, 1 hevc
   std::atomic<bool> rePairRequested{false};
+  std::atomic<int> tabletDisplayW{0}, tabletDisplayH{0}, tabletDisplayHz{0};
+  std::atomic<bool> tabletDisplayPending{false};
+  std::atomic<bool> resetAdaptiveBitrate{false};
   InputInjector input;
   if (cfg.inputEnabled && !input.init()) logEvent("[input] touch/pen injection unavailable");
 
@@ -211,7 +257,16 @@ int main(int argc, char** argv) {
       rePairRequested.store(true, std::memory_order_release);
     }
   };
-  server.onClientReady = [&] { encoder.requestKeyframe(); };
+  server.onClientDisplayInfo = [&](int width, int height, int hz) {
+    tabletDisplayW.store(width, std::memory_order_release);
+    tabletDisplayH.store(height, std::memory_order_release);
+    tabletDisplayHz.store(hz, std::memory_order_release);
+    tabletDisplayPending.store(true, std::memory_order_release);
+  };
+  server.onClientReady = [&] {
+    resetAdaptiveBitrate.store(true, std::memory_order_release);
+    encoder.requestKeyframe();
+  };
   server.onClientDisconnected = [&] { input.releaseAll(); };
   server.onIdrRequest = [&] { encoder.requestKeyframe(); };
   server.onTouch([&](const proto::TouchEvent* e, int n) { if (cfg.inputEnabled) input.handle(e, n); });
@@ -240,7 +295,8 @@ int main(int argc, char** argv) {
   std::thread guiThread;
   try {
     guiThread = std::thread([&] {
-      guiResult = gui_win32::run(cfgPath, streamConfig, controlState, g_run);
+      guiResult = gui_win32::run(cfgPath, streamConfig, controlState, g_run, tokenHex,
+                                 startMinimized);
     });
   } catch (const std::system_error& e) {
     std::fprintf(stderr, "Cannot start control window: %s\n", e.what());
@@ -357,6 +413,9 @@ int main(int argc, char** argv) {
   bool streamingActive = true;
   bool hasPendingFrame = false;
   int effectiveFps = cfg.fps;
+  int dynamicBitrateKbps = cfg.bitrateKbps;
+  uint64_t lastDropped = 0;
+  int cleanBitrateTicks = 0;
   MonitorInfo mon;
   auto lastStatus = Clock::now();
   auto nextEncodeTime = Clock::now();
@@ -383,7 +442,8 @@ int main(int argc, char** argv) {
       const bool captureChanged = applied.displayName != cfg.monitorMatch ||
                                   applied.width != cfg.width ||
                                   applied.height != cfg.height ||
-                                  applied.fps != cfg.fps;
+                                  applied.fps != cfg.fps ||
+                                  applied.matchTabletMode != cfg.matchTabletMode;
       const bool encoderChanged = applied.bitrateKbps != cfg.bitrateKbps ||
                                   (applied.codec == "hevc") != cfg.hevc ||
                                   applied.encoder != cfg.encoder;
@@ -428,6 +488,7 @@ int main(int argc, char** argv) {
         cfg.width = applied.width;
         cfg.height = applied.height;
         cfg.fps = applied.fps;
+        cfg.matchTabletMode = applied.matchTabletMode;
         streamFps = cfg.fps;
         streamReady = false;
         capReady = false;
@@ -439,6 +500,8 @@ int main(int argc, char** argv) {
         cfg.bitrateKbps = applied.bitrateKbps;
         cfg.hevc = applied.codec == "hevc";
         cfg.encoder = applied.encoder;
+        dynamicBitrateKbps = cfg.bitrateKbps;
+        cleanBitrateTicks = 0;
         streamBitrate = cfg.bitrateKbps;
         streamHevc = cfg.hevc;
         streamReady = false;
@@ -490,6 +553,29 @@ int main(int argc, char** argv) {
       }
     }
 
+    if (tabletDisplayPending.exchange(false, std::memory_order_acq_rel) &&
+        cfg.matchTabletMode && capReady) {
+      const int tw = tabletDisplayW.load(std::memory_order_acquire);
+      const int th = tabletDisplayH.load(std::memory_order_acquire);
+      const int thz = tabletDisplayHz.load(std::memory_order_acquire);
+      if (tw > 0 && th > 0 && (tw != cap.width() || th != cap.height())) {
+        int appliedW = 0, appliedH = 0, appliedHz = 0;
+        if (display::applyBestMode(mon, tw, th, thz, appliedW, appliedH, appliedHz)) {
+          if (appliedW != cap.width() || appliedH != cap.height()) {
+            logEvent("[display] matched tablet " + std::to_string(tw) + "x" +
+                     std::to_string(th) + "@" + std::to_string(thz) + "Hz -> " +
+                     std::to_string(appliedW) + "x" + std::to_string(appliedH) + "@" +
+                     std::to_string(appliedHz) + "Hz");
+            streamReady = false;
+            capReady = false;
+            encReady = false;
+            hasPendingFrame = false;
+            server.dropClient();
+          }
+        }
+      }
+    }
+
     if (!streamingActive) {
       Sleep(50);
       continue;
@@ -501,13 +587,25 @@ int main(int argc, char** argv) {
         const std::string msg = "no attached monitor matching \"" + cfg.monitorMatch + "\" (run --list)";
         setInitStatus(msg);
         logEvent("[display] " + msg);
-        Sleep(1000);
+        sleepInterruptible(1000);
         continue;
       }
-      const int targetHz = std::max(cfg.displayHz, cfg.fps);
+      const int wantW = (cfg.matchTabletMode && tabletDisplayW.load() > 0)
+                            ? tabletDisplayW.load()
+                            : cfg.width;
+      const int wantH = (cfg.matchTabletMode && tabletDisplayH.load() > 0)
+                            ? tabletDisplayH.load()
+                            : cfg.height;
+      const int wantHz = (cfg.matchTabletMode && tabletDisplayHz.load() > 0)
+                             ? tabletDisplayHz.load()
+                             : std::max(cfg.displayHz, cfg.fps);
       bool modeApplied = true;
-      if (cfg.applyMode && !display::applyMode(mon, cfg.width, cfg.height, targetHz)) {
-        modeApplied = false;
+      int appliedW = 0, appliedH = 0, appliedHz = 0;
+      if (cfg.applyMode) {
+        modeApplied = cfg.matchTabletMode
+                          ? display::applyBestMode(mon, wantW, wantH, wantHz, appliedW, appliedH,
+                                                   appliedHz)
+                          : display::applyMode(mon, wantW, wantH, wantHz);
       }
       display::find(cfg.monitorMatch, mon);  // refresh rect & active refreshHz after mode attempt
       const int activeW = std::max(2, static_cast<int>(mon.rect.right - mon.rect.left));
@@ -515,14 +613,18 @@ int main(int argc, char** argv) {
       const int activeHz = mon.refreshHz > 0 ? mon.refreshHz : cfg.fps;
       effectiveFps = std::clamp(cfg.fps, 1, std::max(1, activeHz));
       if (!modeApplied) {
-        logEvent("[display] could not set " + std::to_string(cfg.width) + "x" +
-                 std::to_string(cfg.height) + "@" + std::to_string(targetHz) +
+        logEvent("[display] could not set " + std::to_string(wantW) + "x" +
+                 std::to_string(wantH) + "@" + std::to_string(wantHz) +
                  "; adopting active mode " + std::to_string(activeW) + "x" +
                  std::to_string(activeH) + "@" + std::to_string(activeHz) + "Hz (streaming at " +
                  std::to_string(effectiveFps) + " fps)");
       } else {
         logEvent("[display] active mode " + std::to_string(activeW) + "x" +
                  std::to_string(activeH) + "@" + std::to_string(activeHz) + "Hz");
+      }
+      std::string gapWarning;
+      if (display::hasMonitorGap(mon, gapWarning)) {
+        logEvent("[display] NOTE: " + gapWarning);
       }
       input.setTarget(mon.rect);
       capReady = cap.init(mon.gdiName);
@@ -531,7 +633,7 @@ int main(int argc, char** argv) {
       if (!capReady) {
         setInitStatus("DXGI Desktop Duplication capture init failed");
         logEvent("[capture] init failed, retrying");
-        Sleep(1000);
+        sleepInterruptible(1000);
         continue;
       }
     }
@@ -559,7 +661,7 @@ int main(int argc, char** argv) {
         setInitStatus(std::string("failed to initialize ") + (cfg.hevc ? "HEVC" : "H.264") +
                       " video encoder (backend=" + cfg.encoder + ")");
         logEvent("[encoder] init failed, retrying");
-        Sleep(2000);
+        sleepInterruptible(2000);
         continue;
       }
       controlState.setActiveEncoder(encoder.activeBackend());
@@ -605,6 +707,12 @@ int main(int argc, char** argv) {
         hasPendingFrame = true;
       }
 
+      // If the virtual display is idle on connect, grab an immediate GDI baseline frame so the
+      // tablet shows the desktop wallpaper right away instead of waiting for a window move.
+      if (encoder.keyframePending() && !cap.lastFrame()) {
+        cap.captureBaselineFromGdi(mon.rect);
+      }
+
       const auto encodeNow = Clock::now();
       const bool due = encodeNow >= nextEncodeTime;
       if ((hasPendingFrame && due) || (encoder.keyframePending() && cap.lastFrame())) {
@@ -623,6 +731,19 @@ int main(int argc, char** argv) {
     // --- Diagnostics line, once per second ---
     now = Clock::now();
     if (now - lastStatus >= std::chrono::seconds(1)) {
+      if (capReady) {
+        MonitorInfo freshMon;
+        if (display::find(cfg.monitorMatch, freshMon) &&
+            (freshMon.rect.left != mon.rect.left || freshMon.rect.top != mon.rect.top ||
+             freshMon.rect.right != mon.rect.right || freshMon.rect.bottom != mon.rect.bottom)) {
+          mon.rect = freshMon.rect;
+          mon.refreshHz = freshMon.refreshHz;
+          input.setTarget(mon.rect);
+          logEvent("[display] monitor layout updated: rect=(" + std::to_string(mon.rect.left) +
+                   "," + std::to_string(mon.rect.top) + ")-(" + std::to_string(mon.rect.right) +
+                   "," + std::to_string(mon.rect.bottom) + ")");
+        }
+      }
       auto secs = std::chrono::duration<double>(now - lastStatus).count();
       lastStatus = now;
       uint64_t sent = stats.framesSent, bytes = stats.bytesSent;
@@ -630,6 +751,35 @@ int main(int argc, char** argv) {
       const double bitrateKbps = (bytes - lastBytes) * 8 / secs / 1000.0;
       const double rttMs = stats.rttMs.load();
       const uint64_t dropped = stats.framesDropped.load();
+      if (resetAdaptiveBitrate.exchange(false, std::memory_order_acq_rel)) {
+        dynamicBitrateKbps = cfg.bitrateKbps;
+        cleanBitrateTicks = 0;
+        lastDropped = dropped;
+        if (encReady) encoder.setBitrate(dynamicBitrateKbps);
+      } else if (stats.connected && encReady) {
+        const uint64_t deltaDropped = dropped >= lastDropped ? (dropped - lastDropped) : 0;
+        if (deltaDropped >= 3) {
+          cleanBitrateTicks = 0;
+          const int minBitrate = std::max(1000, (cfg.bitrateKbps * 40) / 100);
+          const int nextBitrate = std::max(minBitrate, (dynamicBitrateKbps * 80) / 100);
+          if (nextBitrate < dynamicBitrateKbps) {
+            dynamicBitrateKbps = nextBitrate;
+            encoder.setBitrate(dynamicBitrateKbps);
+            logEvent("[encoder] congestion (" + std::to_string(deltaDropped) +
+                     " dropped); stepping bitrate to " + std::to_string(dynamicBitrateKbps) +
+                     " kbps");
+          }
+        } else if (deltaDropped == 0 && dynamicBitrateKbps < cfg.bitrateKbps) {
+          if (++cleanBitrateTicks >= 3) {
+            cleanBitrateTicks = 0;
+            dynamicBitrateKbps = std::min(cfg.bitrateKbps, (dynamicBitrateKbps * 115) / 100);
+            encoder.setBitrate(dynamicBitrateKbps);
+            logEvent("[encoder] link recovered; raising bitrate to " +
+                     std::to_string(dynamicBitrateKbps) + " kbps");
+          }
+        }
+      }
+      lastDropped = dropped;
       controlState.setConnected(stats.connected);
       controlState.updateTelemetry(fps, bitrateKbps, rttMs, dropped);
       {
@@ -646,9 +796,11 @@ int main(int argc, char** argv) {
   }
   controlState.setStreaming(false);
   controlState.setConnected(false);
+  adb::cancelPending();
+  server.stop();  // Release the TCP port immediately on close.
   audio.stop();
-  server.stop();
   if (adbThread.joinable()) adbThread.join();
   if (guiThread.joinable()) guiThread.join();
+  g_shutdownComplete.store(true, std::memory_order_release);
   return guiResult.load();
 }

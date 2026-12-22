@@ -39,6 +39,8 @@ class Connection(
     @Volatile private var running = false
     @Volatile private var out: BufferedOutputStream? = null
     @Volatile private var socket: Socket? = null
+    @Volatile private var sessionKey: ByteArray? = null
+    private val txCounter = AtomicLong(0)
     @Volatile private var hasConnectedOnce = false
     @Volatile private var consecutiveRejections = 0
     @Volatile private var lastRejectBanner: String? = null
@@ -104,6 +106,8 @@ class Connection(
                 s.tcpNoDelay = true
                 val inp = BufferedInputStream(s.getInputStream(), 256 * 1024)
                 val o = BufferedOutputStream(s.getOutputStream())
+                sessionKey = null
+                txCounter.set(0)
                 out = o
                 val codecMask = Protocol.supportedCodecMask()
                 Log.i(
@@ -112,12 +116,13 @@ class Connection(
                         "(${screenW}x${screenH}@${hz}Hz mask=0x${codecMask.toString(16)} " +
                         "token=${Protocol.maskToken(activeToken)})"
                 )
+                val helloFlags = if (activeToken != null) Protocol.FLAG_HELLO_CRYPTO else 0
                 Protocol.writeFrame(
-                    o, Protocol.HELLO, 0, nowUs(),
+                    o, Protocol.HELLO, helloFlags, nowUs(),
                     Protocol.helloPayload(screenW, screenH, hz, codecMask, activeToken)
                 )
                 lastIdrRequestUs.set(0)
-                val outcome = readLoop(inp, o, activePort)
+                val outcome = readLoop(inp, o, activePort, activeToken)
                 receivedConfig = outcome.gotConfig
                 receivedReject = outcome.gotReject
                 if (receivedConfig) {
@@ -149,6 +154,7 @@ class Connection(
                 if (socket === s) {
                     out = null
                     socket = null
+                    sessionKey = null
                 }
                 try { s.close() } catch (_: IOException) {}
                 listener.onDisconnected()
@@ -175,18 +181,85 @@ class Connection(
 
     private data class ReadOutcome(val gotConfig: Boolean, val gotReject: Boolean)
 
-    private fun readLoop(inp: BufferedInputStream, o: BufferedOutputStream, activePort: Int): ReadOutcome {
+    private fun writeClientFrame(o: BufferedOutputStream, type: Int, flags: Int, ptsUs: Long, payload: ByteArray) {
+        synchronized(o) {
+            val key = sessionKey
+            if (key == null) {
+                Protocol.writeFrame(o, type, flags, ptsUs, payload)
+            } else {
+                val plain = Protocol.encodeFrame(type, flags, ptsUs, payload)
+                val cipher = Protocol.aesGcmEncrypt(key, 1, txCounter.getAndIncrement(), plain)
+                Protocol.writeFrame(o, Protocol.ENC_FRAME, 0, ptsUs, cipher)
+            }
+        }
+    }
+
+    private fun readLoop(
+        inp: BufferedInputStream,
+        o: BufferedOutputStream,
+        activePort: Int,
+        activeToken: ByteArray?,
+    ): ReadOutcome {
         val scratch = ByteArray(Protocol.HEADER_SIZE)
         var buf = ByteArray(256 * 1024)
         var lastPing = 0L
         var gotConfig = false
+        var rxCounter = 0L
         while (running) {
             val h = Protocol.readHeader(inp, scratch) ?: return ReadOutcome(gotConfig, false)
             if (h.length > buf.size) buf = ByteArray(h.length)
             if (!Protocol.readFully(inp, buf, h.length)) return ReadOutcome(gotConfig, false)
-            when (h.type) {
+
+            var frameType = h.type
+            var frameFlags = h.flags
+            var framePayload: ByteArray
+            var frameLen = h.length
+
+            if (frameType == Protocol.CRYPTO_INIT) {
+                if (h.length != 1 + Protocol.CRYPTO_SALT_BYTES ||
+                    (buf[0].toInt() and 0xFF) != Protocol.CIPHER_AES_128_GCM ||
+                    activeToken == null
+                ) {
+                    throw IOException("invalid CRYPTO_INIT packet")
+                }
+                val salt = buf.copyOfRange(1, 1 + Protocol.CRYPTO_SALT_BYTES)
+                sessionKey = Protocol.deriveSessionKey(activeToken, salt)
+                txCounter.set(0)
+                rxCounter = 0L
+                Log.i(TAG, "LAN AES-128-GCM transport encryption active")
+                continue
+            }
+
+            val key = sessionKey
+            if (key != null) {
+                if (frameType != Protocol.ENC_FRAME) {
+                    throw IOException("received unencrypted frame on encrypted session")
+                }
+                val plain = try {
+                    Protocol.aesGcmDecrypt(key, 0, rxCounter++, buf.copyOf(h.length))
+                } catch (e: Exception) {
+                    throw IOException("AES-GCM authentication/decryption failed", e)
+                }
+                if (plain.size < Protocol.HEADER_SIZE) {
+                    throw IOException("truncated decrypted frame")
+                }
+                val ib = ByteBuffer.wrap(plain, 0, Protocol.HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+                val magic = ib.short.toInt() and 0xFFFF
+                if (magic != Protocol.MAGIC) throw IOException("bad inner magic 0x${magic.toString(16)}")
+                frameType = ib.get().toInt() and 0xFF
+                frameFlags = ib.get().toInt() and 0xFF
+                frameLen = ib.int
+                if (frameLen < 0 || frameLen != plain.size - Protocol.HEADER_SIZE) {
+                    throw IOException("bad inner frame length $frameLen")
+                }
+                framePayload = plain.copyOfRange(Protocol.HEADER_SIZE, plain.size)
+            } else {
+                framePayload = buf.copyOf(h.length)
+            }
+
+            when (frameType) {
                 Protocol.REJECT -> {
-                    val reject = RejectInfo.parse(buf.copyOf(h.length))
+                    val reject = RejectInfo.parse(framePayload)
                     val banner = reject.formatBanner()
                     lastRejectBanner = banner
                     Log.e(TAG, "Server rejected handshake: $banner")
@@ -194,7 +267,7 @@ class Connection(
                     return ReadOutcome(gotConfig, true)
                 }
                 Protocol.CONFIG -> try {
-                    val config = StreamConfig.parse(buf.copyOf(h.length))
+                    val config = StreamConfig.parse(framePayload)
                     if (config.port != activePort) throw IOException("CONFIG port does not match connection")
                     gotConfig = true
                     hasConnectedOnce = true
@@ -203,29 +276,28 @@ class Connection(
                     Log.i(
                         TAG,
                         "Connected: CONFIG ${config.width}x${config.height}@${config.fps}fps " +
-                            "${if (config.hevc) "HEVC" else "H.264"} ${config.bitrateKbps}kbps"
+                            "${if (config.hevc) "HEVC" else "H.264"} ${config.bitrateKbps}kbps" +
+                            if (sessionKey != null) " [AES-128-GCM]" else ""
                     )
                     listener.onState("Connected")
                     listener.onConfig(config)
                 } catch (e: IllegalArgumentException) {
                     throw IOException("invalid CONFIG packet", e)
                 }
-                Protocol.VIDEO -> listener.onVideo(buf.copyOf(h.length), (h.flags and Protocol.FLAG_KEY) != 0)
+                Protocol.VIDEO -> listener.onVideo(framePayload, (frameFlags and Protocol.FLAG_KEY) != 0)
                 Protocol.AUDIO -> try {
-                    listener.onAudio(AudioChunk.parse(buf.copyOf(h.length)))
+                    listener.onAudio(AudioChunk.parse(framePayload))
                 } catch (e: IllegalArgumentException) {
                     throw IOException("invalid AUDIO packet", e)
                 }
                 Protocol.CURSOR -> try {
-                    listener.onCursor(CursorUpdate.parse(h.flags, buf.copyOf(h.length)))
+                    listener.onCursor(CursorUpdate.parse(frameFlags, framePayload))
                 } catch (e: IllegalArgumentException) {
                     throw IOException("invalid cursor packet", e)
                 }
-                Protocol.PING -> synchronized(o) {
-                    Protocol.writeFrame(o, Protocol.PONG, 0, nowUs(), buf.copyOf(h.length))
-                }
-                Protocol.PONG -> if (h.length == 8) {
-                    val t0 = ByteBuffer.wrap(buf, 0, 8).order(ByteOrder.LITTLE_ENDIAN).long
+                Protocol.PING -> writeClientFrame(o, Protocol.PONG, 0, nowUs(), framePayload)
+                Protocol.PONG -> if (frameLen == 8) {
+                    val t0 = ByteBuffer.wrap(framePayload, 0, 8).order(ByteOrder.LITTLE_ENDIAN).long
                     listener.onRtt((nowUs() - t0) / 1000.0)
                 }
             }
@@ -233,7 +305,7 @@ class Connection(
             if (t - lastPing > 1_000_000) {
                 lastPing = t
                 val p = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(t).array()
-                synchronized(o) { Protocol.writeFrame(o, Protocol.PING, 0, t, p) }
+                writeClientFrame(o, Protocol.PING, 0, t, p)
             }
         }
         return ReadOutcome(gotConfig, false)
@@ -283,7 +355,7 @@ class Connection(
             writer.execute {
                 try {
                     if (socket !== target || out !== o) return@execute
-                    synchronized(o) { Protocol.writeFrame(o, type, 0, nowUs(), payload) }
+                    writeClientFrame(o, type, 0, nowUs(), payload)
                 } catch (_: IOException) {
                     try { target.close() } catch (_: IOException) {}
                 }

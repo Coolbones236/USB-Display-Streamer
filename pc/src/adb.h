@@ -26,4 +26,7 @@ bool installApk(const std::string& serial, const std::string& apkPath, std::stri
 bool launchViewer(const std::string& serial, int port, const std::string& host,
                   const std::string& tokenHex, std::string& out,
                   const std::string& appId = kDefaultAppId, bool forceRestart = true);
+
+// Signals any in-flight ADB command to terminate promptly during application shutdown.
+void cancelPending();
 }  // namespace adb

@@ -1,0 +1,12 @@
+# Windows / CMake build outputs
+pc/build/
+dist/
+*.user
+
+# Android / Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml

@@ -24,7 +24,7 @@ target_include_directories(usb-display PRIVATE src ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(usb-display PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(usb-display PRIVATE
   ${FFMPEG_LIBRARIES}
-  d3d11 dxgi ws2_32 user32 gdi32 shell32 ole32 bcrypt)
+  d3d11 dxgi ws2_32 user32 gdi32 shell32 ole32 advapi32 bcrypt)
 target_compile_definitions(usb-display PRIVATE
   WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 

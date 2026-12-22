@@ -20,4 +20,12 @@ bool find(const std::string& match, MonitorInfo& out);
 
 // Tries to switch the monitor to width x height @ hz. Returns false if unsupported.
 bool applyMode(const MonitorInfo& m, int width, int height, int hz);
+
+// Tries exact (desiredW x desiredH @ desiredHz), then searches all driver-supported modes
+// for the closest aspect-ratio / resolution match. Returns true if a mode was applied.
+bool applyBestMode(const MonitorInfo& m, int desiredW, int desiredH, int desiredHz,
+                   int& appliedW, int& appliedH, int& appliedHz);
+
+// Checks whether `target` is separated by a gap from all other attached monitors.
+bool hasMonitorGap(const MonitorInfo& target, std::string& warning);
 }  // namespace display

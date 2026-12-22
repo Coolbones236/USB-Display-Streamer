@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
   pull_request:
     branches:
       - main
@@ -14,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -62,7 +64,7 @@ jobs:
             echo "Release signing secrets not configured; falling back to unsigned release APK and app-debug.apk."
           fi
 
-          gradle assembleDebug assembleRelease --no-daemon
+          gradle testDebugUnitTest assembleDebug assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: usb-display-apk
@@ -137,3 +139,42 @@ jobs:
         with:
           name: usb-display-windows
           path: dist/
+
+  bundle:
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: usb-display-windows
+          path: bundle
+      - uses: actions/download-artifact@v4
+        with:
+          name: usb-display-apk
+          path: apks
+      - name: Assemble plug-and-play release bundle
+        shell: bash
+        run: |
+          if [ -f apks/release/app-release.apk ]; then
+            cp apks/release/app-release.apk bundle/app-release.apk
+          elif [ -f apks/app-release.apk ]; then
+            cp apks/app-release.apk bundle/app-release.apk
+          fi
+          if [ -f apks/debug/app-debug.apk ]; then
+            cp apks/debug/app-debug.apk bundle/app-debug.apk
+          elif [ -f apks/app-debug.apk ]; then
+            cp apks/app-debug.apk bundle/app-debug.apk
+          fi
+          (cd bundle && zip -r ../usb-display-bundle.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usb-display-bundle
+          path: usb-display-bundle.zip
+      - name: Publish GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" usb-display-bundle.zip \
+            --title "USB Display Streamer ${GITHUB_REF_NAME}" \
+            --generate-notes

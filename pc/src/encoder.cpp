@@ -311,6 +311,15 @@ bool Encoder::init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int w, int h, in
   return true;
 }
 
+void Encoder::setBitrate(int bitrateKbps) {
+  if (!cc_ || bitrateKbps < 100) return;
+  const int64_t bps = static_cast<int64_t>(bitrateKbps) * 1000;
+  cc_->bit_rate = bps;
+  cc_->rc_max_rate = bps;
+  const int fps = cc_->framerate.num > 0 ? cc_->framerate.num : 60;
+  cc_->rc_buffer_size = static_cast<int>(std::max<int64_t>(bps / fps * 2, 256 * 1024));
+}
+
 bool Encoder::encode(ID3D11Texture2D* src, uint64_t ptsUs,
                      const std::function<void(EncodedPacket&&)>& sink) {
   ID3D11Texture2D* dst = nullptr;

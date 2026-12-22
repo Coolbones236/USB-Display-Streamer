@@ -400,6 +400,8 @@ void Server::acceptLoop() {
       sendRejectAndClose(c, proto::ERR_PROTOCOL_VERSION, oss.str());
       continue;
     }
+    bool tokenValidForCrypto = false;
+    auth::Token sessionAuthToken{};
     {
       std::lock_guard<std::mutex> l(authMu_);
       if (tokenRequired_) {
@@ -420,10 +422,17 @@ void Server::acceptLoop() {
           if (onBadToken) onBadToken(peerIp);
           continue;
         }
+        tokenValidForCrypto = true;
+        sessionAuthToken = expectedToken_;
         logLine("[net] auth OK for " + peerAddr + " [token=" + clientMasked + "]");
       } else {
         logLine("[net] auth skipped for " + peerAddr + " (token_required=false)");
       }
+    }
+
+    if (onClientDisplayInfo) {
+      onClientDisplayInfo(static_cast<int>(screenWidth), static_cast<int>(screenHeight),
+                          static_cast<int>(refreshHz));
     }
 
     auto waitForConfig = [&](int waitMs) {
@@ -500,6 +509,36 @@ void Server::acceptLoop() {
               peerAddr);
     }
 
+    // Enable AES-128-GCM transport encryption on non-loopback (LAN/Wi-Fi) connections
+    // (or when explicitly forced for testing) if the client advertised crypto support.
+    auth::AesGcm txCrypto, rxCrypto;
+    const bool clientSupportsCrypto = (h.flags & proto::FLAG_HELLO_CRYPTO) != 0;
+    const bool wantCrypto =
+        tokenValidForCrypto && clientSupportsCrypto &&
+        (peerIp != "127.0.0.1" || forceEncryption_.load(std::memory_order_acquire));
+    if (wantCrypto) {
+      uint8_t salt[auth::kCryptoSaltBytes]{};
+      auth::Token sessionKey{};
+      if (!auth::randomBytes(salt, sizeof(salt)) ||
+          !auth::deriveSessionKey(sessionAuthToken, salt, sizeof(salt), sessionKey) ||
+          !txCrypto.init(sessionKey) || !rxCrypto.init(sessionKey)) {
+        logLine("[net] failed to initialize AES-128-GCM session for " + peerAddr);
+        sendRejectAndClose(c, proto::ERR_PROTOCOL_VERSION, "failed to initialize LAN encryption");
+        continue;
+      }
+      uint8_t cryptoPayload[1 + auth::kCryptoSaltBytes]{};
+      cryptoPayload[0] = proto::CIPHER_AES_128_GCM;
+      std::memcpy(cryptoPayload + 1, salt, sizeof(salt));
+      auto cryptoFrame = proto::makeFrame(proto::CRYPTO_INIT, 0, nowUs(), cryptoPayload,
+                                          static_cast<uint32_t>(sizeof(cryptoPayload)));
+      if (!sendAll(c, cryptoFrame.data(), cryptoFrame.size())) {
+        logLine("[net] closing " + peerAddr + ": failed to send CRYPTO_INIT");
+        closeClient(c);
+        continue;
+      }
+      logLine("[net] AES-128-GCM transport encryption enabled for " + peerAddr);
+    }
+
     to = 0;  // blocking reads from here on
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
 
@@ -512,8 +551,10 @@ void Server::acceptLoop() {
     enqueue(proto::makeFrame(proto::CONFIG, 0, nowUs(), cfg.data(), (uint32_t)cfg.size()), false);
     if (onClientReady) onClientReady();
 
-    std::thread tx(&Server::senderLoop, this, (uintptr_t)c);
-    const std::string disconnectReason = readerLoop((uintptr_t)c);  // returns on disconnect
+    const auth::AesGcm* txPtr = txCrypto.ready() ? &txCrypto : nullptr;
+    const auth::AesGcm* rxPtr = rxCrypto.ready() ? &rxCrypto : nullptr;
+    std::thread tx(&Server::senderLoop, this, (uintptr_t)c, txPtr);
+    const std::string disconnectReason = readerLoop((uintptr_t)c, rxPtr);  // returns on disconnect
 
     clientAlive_ = false;
     cv_.notify_all();
@@ -525,8 +566,78 @@ void Server::acceptLoop() {
   }
 }
 
-std::string Server::readerLoop(uintptr_t sock) {
+void Server::dispatchClientFrame(const proto::Header& h, const std::vector<uint8_t>& payload) {
+  switch (h.type) {
+    case proto::PING:
+      enqueue(proto::makeFrame(proto::PONG, 0, nowUs(), payload.data(), h.length), false);
+      break;
+    case proto::PONG:
+      if (h.length == 8) {
+        uint64_t t0;
+        std::memcpy(&t0, payload.data(), 8);
+        stats_.rttMs = (nowUs() - t0) / 1000.0;
+      }
+      break;
+    case proto::REQ_IDR:
+      if (onIdrRequest) onIdrRequest();
+      break;
+    case proto::TOUCH:
+      if (touch_ && h.length >= 1) {
+        int n = payload[0];
+        if ((size_t)n * sizeof(proto::TouchEventV1) + 1 == payload.size()) {
+          std::vector<proto::TouchEvent> ev(n);
+          for (int i = 0; i < n; ++i) {
+            proto::TouchEventV1 old{};
+            std::memcpy(&old, payload.data() + 1 + i * sizeof(old), sizeof(old));
+            ev[i] = {old.id, old.action, old.tool, old.buttons, old.x, old.y, old.pressure, 0.f, 0.f};
+          }
+          ev.erase(std::remove_if(ev.begin(), ev.end(), [](const auto& event) {
+            return !validTouch(event);
+          }), ev.end());
+          if (!ev.empty()) touch_(ev.data(), (int)ev.size());
+        }
+      }
+      break;
+    case proto::TOUCH_EXT:
+      if (touch_ && h.length >= 1) {
+        int n = payload[0];
+        if ((size_t)n * sizeof(proto::TouchEvent) + 1 == payload.size()) {
+          std::vector<proto::TouchEvent> ev(n);
+          std::memcpy(ev.data(), payload.data() + 1, n * sizeof(proto::TouchEvent));
+          ev.erase(std::remove_if(ev.begin(), ev.end(), [](const auto& event) {
+            return !validTouch(event);
+          }), ev.end());
+          if (!ev.empty()) touch_(ev.data(), (int)ev.size());
+        }
+      }
+      break;
+    case proto::SCROLL:
+      if (h.length == 16 && scroll_) {
+        float x, y, cursorX, cursorY;
+        std::memcpy(&x, payload.data(), 4);
+        std::memcpy(&y, payload.data() + 4, 4);
+        std::memcpy(&cursorX, payload.data() + 8, 4);
+        std::memcpy(&cursorY, payload.data() + 12, 4);
+        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(cursorX) && std::isfinite(cursorY) &&
+            cursorX >= 0.f && cursorX <= 1.f && cursorY >= 0.f && cursorY <= 1.f)
+          scroll_(std::clamp(x, -100.f, 100.f), std::clamp(y, -100.f, 100.f), cursorX, cursorY);
+      }
+      break;
+    case proto::KEY:
+      if (h.length == 4 && key_) {
+        uint16_t code;
+        std::memcpy(&code, payload.data() + 1, 2);
+        if (payload[0] <= proto::UNICODE_KEY)
+          key_(payload[0], code, payload[3] != 0);
+      }
+      break;
+    default: break;
+  }
+}
+
+std::string Server::readerLoop(uintptr_t sock, const auth::AesGcm* rxCrypto) {
   SOCKET s = (SOCKET)sock;
+  uint64_t rxCounter = 0;
   for (;;) {
     uint8_t hb[proto::kHeaderSize];
     if (!recvAll(s, hb, sizeof hb)) {
@@ -535,7 +646,7 @@ std::string Server::readerLoop(uintptr_t sock) {
     }
     proto::Header h;
     std::memcpy(&h, hb, sizeof h);
-    if (h.magic != proto::kMagic || h.length > (1u << 16)) {
+    if (h.magic != proto::kMagic || h.length > (1u << 17)) {
       std::ostringstream oss;
       oss << "protocol desync (magic=0x" << std::hex << static_cast<unsigned>(h.magic)
           << std::dec << " len=" << h.length << ")";
@@ -547,78 +658,49 @@ std::string Server::readerLoop(uintptr_t sock) {
       return err == 0 ? "peer closed mid-frame" : ("payload recv error wsa=" + std::to_string(err));
     }
 
-    switch (h.type) {
-      case proto::PING:
-        enqueue(proto::makeFrame(proto::PONG, 0, nowUs(), payload.data(), h.length), false);
-        break;
-      case proto::PONG:
-        if (h.length == 8) {
-          uint64_t t0;
-          std::memcpy(&t0, payload.data(), 8);
-          stats_.rttMs = (nowUs() - t0) / 1000.0;
-        }
-        break;
-      case proto::REQ_IDR:
-        if (onIdrRequest) onIdrRequest();
-        break;
-      case proto::TOUCH:
-        if (touch_ && h.length >= 1) {
-          int n = payload[0];
-          if ((size_t)n * sizeof(proto::TouchEventV1) + 1 == payload.size()) {
-            std::vector<proto::TouchEvent> ev(n);
-            for (int i = 0; i < n; ++i) {
-              proto::TouchEventV1 old{};
-              std::memcpy(&old, payload.data() + 1 + i * sizeof(old), sizeof(old));
-              ev[i] = {old.id, old.action, old.tool, old.buttons, old.x, old.y, old.pressure, 0.f, 0.f};
-            }
-            ev.erase(std::remove_if(ev.begin(), ev.end(), [](const auto& event) {
-              return !validTouch(event);
-            }), ev.end());
-            if (!ev.empty()) touch_(ev.data(), (int)ev.size());
-          }
-        }
-        break;
-      case proto::TOUCH_EXT:
-        if (touch_ && h.length >= 1) {
-          int n = payload[0];
-          if ((size_t)n * sizeof(proto::TouchEvent) + 1 == payload.size()) {
-            std::vector<proto::TouchEvent> ev(n);
-            std::memcpy(ev.data(), payload.data() + 1, n * sizeof(proto::TouchEvent));
-            ev.erase(std::remove_if(ev.begin(), ev.end(), [](const auto& event) {
-              return !validTouch(event);
-            }), ev.end());
-            if (!ev.empty()) touch_(ev.data(), (int)ev.size());
-          }
-        }
-        break;
-      case proto::SCROLL:
-        if (h.length == 16 && scroll_) {
-          float x, y, cursorX, cursorY;
-          std::memcpy(&x, payload.data(), 4);
-          std::memcpy(&y, payload.data() + 4, 4);
-          std::memcpy(&cursorX, payload.data() + 8, 4);
-          std::memcpy(&cursorY, payload.data() + 12, 4);
-          if (std::isfinite(x) && std::isfinite(y) && std::isfinite(cursorX) && std::isfinite(cursorY) &&
-              cursorX >= 0.f && cursorX <= 1.f && cursorY >= 0.f && cursorY <= 1.f)
-            scroll_(std::clamp(x, -100.f, 100.f), std::clamp(y, -100.f, 100.f), cursorX, cursorY);
-        }
-        break;
-      case proto::KEY:
-        if (h.length == 4 && key_) {
-          uint16_t code;
-          std::memcpy(&code, payload.data() + 1, 2);
-          if (payload[0] <= proto::UNICODE_KEY)
-            key_(payload[0], code, payload[3] != 0);
-        }
-        break;
-      default: break;
+    if (rxCrypto) {
+      if (h.type != proto::ENC_FRAME) {
+        return "received unencrypted frame on encrypted LAN session";
+      }
+      std::vector<uint8_t> plain;
+      if (!rxCrypto->decrypt(1, rxCounter++, payload.data(), payload.size(), plain) ||
+          plain.size() < proto::kHeaderSize) {
+        return "AES-GCM decryption/authentication failed";
+      }
+      proto::Header inner{};
+      std::memcpy(&inner, plain.data(), sizeof(inner));
+      if (inner.magic != proto::kMagic ||
+          inner.length != plain.size() - proto::kHeaderSize) {
+        return "invalid decrypted inner frame";
+      }
+      std::vector<uint8_t> innerPayload(plain.begin() + proto::kHeaderSize, plain.end());
+      dispatchClientFrame(inner, innerPayload);
+    } else {
+      dispatchClientFrame(h, payload);
     }
   }
 }
 
-void Server::senderLoop(uintptr_t sock) {
+void Server::senderLoop(uintptr_t sock, const auth::AesGcm* txCrypto) {
   SOCKET s = (SOCKET)sock;
   uint64_t lastPing = 0;
+  uint64_t txCounter = 0;
+  auto sendFrameBytes = [&](const std::vector<uint8_t>& frameBytes) -> bool {
+    if (!txCrypto) {
+      if (!sendAll(s, frameBytes.data(), frameBytes.size())) return false;
+      stats_.bytesSent += frameBytes.size();
+      return true;
+    }
+    std::vector<uint8_t> cipher;
+    if (!txCrypto->encrypt(0, txCounter++, frameBytes.data(), frameBytes.size(), cipher)) {
+      return false;
+    }
+    auto env = proto::makeFrame(proto::ENC_FRAME, 0, nowUs(), cipher.data(),
+                                static_cast<uint32_t>(cipher.size()));
+    if (!sendAll(s, env.data(), env.size())) return false;
+    stats_.bytesSent += env.size();
+    return true;
+  };
   while (clientAlive_) {
     Item it;
     {
@@ -628,14 +710,13 @@ void Server::senderLoop(uintptr_t sock) {
       if (!q_.empty()) { it = std::move(q_.front()); q_.pop_front(); }
     }
     if (!it.bytes.empty()) {
-      if (!sendAll(s, it.bytes.data(), it.bytes.size())) { shutdown(s, SD_BOTH); break; }
-      stats_.bytesSent += it.bytes.size();
+      if (!sendFrameBytes(it.bytes)) { shutdown(s, SD_BOTH); break; }
     }
     uint64_t t = nowUs();
     if (t - lastPing > 1'000'000) {
       lastPing = t;
       auto p = proto::makeFrame(proto::PING, 0, t, (const uint8_t*)&t, 8);
-      if (!sendAll(s, p.data(), p.size())) { shutdown(s, SD_BOTH); break; }
+      if (!sendFrameBytes(p)) { shutdown(s, SD_BOTH); break; }
     }
   }
 }

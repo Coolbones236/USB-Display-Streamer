@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -155,6 +156,125 @@ bool constantTimeEqual(const uint8_t* a, const uint8_t* b, std::size_t length) {
     diff = static_cast<uint8_t>(diff | (a[i] ^ b[i]));
   }
   return diff == 0;
+}
+
+bool randomBytes(uint8_t* out, std::size_t length) {
+  if (!out || length == 0) return false;
+  return BCryptGenRandom(nullptr, out, static_cast<ULONG>(length),
+                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
+
+bool deriveSessionKey(const Token& token, const uint8_t* salt, std::size_t saltLen, Token& outKey) {
+  if (!salt || saltLen == 0) return false;
+  BCRYPT_ALG_HANDLE hAlg = nullptr;
+  BCRYPT_HASH_HANDLE hHash = nullptr;
+  if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
+  bool ok = false;
+  if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) == 0) {
+    uint8_t digest[32]{};
+    if (BCryptHashData(hHash, const_cast<PUCHAR>(token.data()),
+                       static_cast<ULONG>(token.size()), 0) == 0 &&
+        BCryptHashData(hHash, const_cast<PUCHAR>(salt), static_cast<ULONG>(saltLen), 0) == 0 &&
+        BCryptFinishHash(hHash, digest, sizeof(digest), 0) == 0) {
+      std::memcpy(outKey.data(), digest, outKey.size());
+      ok = true;
+    }
+    BCryptDestroyHash(hHash);
+  }
+  BCryptCloseAlgorithmProvider(hAlg, 0);
+  return ok;
+}
+
+static void buildNonce(uint8_t direction, uint64_t counter, uint8_t nonce[kGcmNonceBytes]) {
+  nonce[0] = direction;
+  nonce[1] = 0;
+  nonce[2] = 0;
+  nonce[3] = 0;
+  std::memcpy(nonce + 4, &counter, 8);
+}
+
+AesGcm::~AesGcm() { reset(); }
+
+void AesGcm::reset() {
+  if (keyHandle_) {
+    BCryptDestroyKey(static_cast<BCRYPT_KEY_HANDLE>(keyHandle_));
+    keyHandle_ = nullptr;
+  }
+  if (algHandle_) {
+    BCryptCloseAlgorithmProvider(static_cast<BCRYPT_ALG_HANDLE>(algHandle_), 0);
+    algHandle_ = nullptr;
+  }
+}
+
+bool AesGcm::init(const Token& key) {
+  reset();
+  BCRYPT_ALG_HANDLE hAlg = nullptr;
+  if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, nullptr, 0) != 0) return false;
+  if (BCryptSetProperty(hAlg, BCRYPT_CHAINING_MODE,
+                        reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+                        static_cast<ULONG>(sizeof(BCRYPT_CHAIN_MODE_GCM)), 0) != 0) {
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return false;
+  }
+  BCRYPT_KEY_HANDLE hKey = nullptr;
+  if (BCryptGenerateSymmetricKey(hAlg, &hKey, nullptr, 0,
+                                 const_cast<PUCHAR>(key.data()),
+                                 static_cast<ULONG>(key.size()), 0) != 0) {
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return false;
+  }
+  algHandle_ = hAlg;
+  keyHandle_ = hKey;
+  return true;
+}
+
+bool AesGcm::encrypt(uint8_t direction, uint64_t counter, const uint8_t* plain, std::size_t len,
+                     std::vector<uint8_t>& outCipherAndTag) const {
+  if (!keyHandle_ || (!plain && len > 0)) return false;
+  uint8_t nonce[kGcmNonceBytes]{};
+  buildNonce(direction, counter, nonce);
+  outCipherAndTag.resize(len + kGcmTagBytes);
+
+  BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+  BCRYPT_INIT_AUTH_MODE_INFO(info);
+  info.pbNonce = nonce;
+  info.cbNonce = sizeof(nonce);
+  info.pbTag = outCipherAndTag.data() + len;
+  info.cbTag = static_cast<ULONG>(kGcmTagBytes);
+
+  ULONG cbResult = 0;
+  const NTSTATUS status = BCryptEncrypt(
+      static_cast<BCRYPT_KEY_HANDLE>(keyHandle_),
+      const_cast<PUCHAR>(plain), static_cast<ULONG>(len),
+      &info, nullptr, 0,
+      outCipherAndTag.data(), static_cast<ULONG>(len),
+      &cbResult, 0);
+  return status == 0 && cbResult == len;
+}
+
+bool AesGcm::decrypt(uint8_t direction, uint64_t counter, const uint8_t* cipherAndTag,
+                     std::size_t len, std::vector<uint8_t>& outPlain) const {
+  if (!keyHandle_ || !cipherAndTag || len < kGcmTagBytes) return false;
+  const std::size_t cipherLen = len - kGcmTagBytes;
+  uint8_t nonce[kGcmNonceBytes]{};
+  buildNonce(direction, counter, nonce);
+  outPlain.resize(cipherLen);
+
+  BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+  BCRYPT_INIT_AUTH_MODE_INFO(info);
+  info.pbNonce = nonce;
+  info.cbNonce = sizeof(nonce);
+  info.pbTag = const_cast<PUCHAR>(cipherAndTag + cipherLen);
+  info.cbTag = static_cast<ULONG>(kGcmTagBytes);
+
+  ULONG cbResult = 0;
+  const NTSTATUS status = BCryptDecrypt(
+      static_cast<BCRYPT_KEY_HANDLE>(keyHandle_),
+      const_cast<PUCHAR>(cipherAndTag), static_cast<ULONG>(cipherLen),
+      &info, nullptr, 0,
+      outPlain.data(), static_cast<ULONG>(cipherLen),
+      &cbResult, 0);
+  return status == 0 && cbResult == cipherLen;
 }
 
 }  // namespace auth

@@ -13,6 +13,7 @@ bool focusExistingWindow();
 
 // Runs the native control window on the calling thread.
 int run(const std::string& configPath, StreamConfig config, HostControlState& state,
-        std::atomic<bool>& processRunning);
+        std::atomic<bool>& processRunning, const std::string& pairingTokenHex = {},
+        bool startMinimized = false);
 
 }  // namespace gui_win32

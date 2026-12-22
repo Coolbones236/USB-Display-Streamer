@@ -35,6 +35,8 @@ class Server {
   void setBindAddress(const std::string& addr) { bindAddress_ = addr.empty() ? "127.0.0.1" : addr; }
   const std::string& bindAddress() const { return bindAddress_; }
   void setAuthToken(const auth::Token& token, bool required);
+  // Forces AES-128-GCM encryption even on loopback (primarily for automated tests).
+  void setForceEncryption(bool force) { forceEncryption_ = force; }
   // Disconnect the current client (it reconnects and receives a fresh CONFIG).
   void dropClient();
 
@@ -51,6 +53,7 @@ class Server {
   // Called if the client does not support the configured codec but does support the alternate one.
   // Returns true if the host accepted the fallback request and will rebuild the encoder.
   std::function<bool(bool wantHevc)> requestCodecFallback;
+  std::function<void(int width, int height, int hz)> onClientDisplayInfo;
   std::function<void(const std::string& peerIp)> onBadToken;
   std::function<void(const std::string&)> onLog;
   std::function<void()> onClientReady;  // client connected -> force an IDR
@@ -67,8 +70,9 @@ class Server {
 
  private:
   void acceptLoop();
-  void senderLoop(uintptr_t sock);
-  std::string readerLoop(uintptr_t sock);
+  void senderLoop(uintptr_t sock, const auth::AesGcm* txCrypto);
+  std::string readerLoop(uintptr_t sock, const auth::AesGcm* rxCrypto);
+  void dispatchClientFrame(const proto::Header& h, const std::vector<uint8_t>& payload);
   void closeClient(uintptr_t sock);
   void logLine(const std::string& message) const;
   void sendRejectAndClose(uintptr_t sock, proto::RejectCode code, const std::string& detail);
@@ -99,6 +103,7 @@ class Server {
   std::mutex authMu_;
   auth::Token expectedToken_{};
   bool tokenRequired_ = false;
+  std::atomic<bool> forceEncryption_{false};
 
   void* cachedCursor_ = nullptr;
   uint16_t cursorShapeWidth_ = 0;

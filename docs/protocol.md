@@ -18,13 +18,15 @@ forwards to the PC. All integers are **little-endian**.
 
 | Type | Name   | Dir  | Payload |
 |-----:|--------|------|---------|
-| 0x01 | HELLO  | A→PC | `u16 width, u16 height, u16 refresh_hz, u8 codec_mask` (bit0 H.264, bit1 HEVC), optional `u8 token[16]` |
+| 0x01 | HELLO  | A→PC | `u16 width, u16 height, u16 refresh_hz, u8 codec_mask` (bit0 H.264, bit1 HEVC), optional `u8 token[16]`. `flags` bit0 (`FLAG_HELLO_CRYPTO`) advertises AES-128-GCM support |
 | 0x02 | CONFIG | PC→A | `u8 codec (0=H264,1=HEVC), u16 width, u16 height, u16 fps, u32 bitrate_kbps, u16 port` |
 | 0x03 | VIDEO  | PC→A | Annex-B NAL units. flags: bit0 = keyframe, bit1 = contains SPS/PPS/VPS |
 | 0x04 | PING   | both | `u64 echo_token` (sender's pts_us) |
 | 0x05 | PONG   | both | same payload as the PING it answers |
 | 0x06 | REQ_IDR| A→PC | empty. Android asks for a keyframe (after decoder reset / corruption) |
 | 0x07 | REJECT | PC→A | `u8 reason_code` (`1=ERR_BAD_TOKEN, 2=ERR_CODEC_MISMATCH, 3=ERR_PROTOCOL_VERSION, 4=ERR_DISPLAY_INIT, 5=ERR_SERVER_STOPPED`) + optional UTF-8 detail |
+| 0x08 | ENC_FRAME | both | AES-128-GCM encrypted standard frame (`ciphertext \|\| tag[16]`). Nonce: `u8 dir (0=PC→A, 1=A→PC), u8[3] 0, u64 counter_le` |
+| 0x09 | CRYPTO_INIT | PC→A | `u8 cipher (1=AES-128-GCM), u8 session_salt[12]`. Session key = `SHA256(token \|\| salt)[0..15]` |
 | 0x10 | TOUCH  | A→PC | legacy `u8 count` then `count` x 16-byte events |
 | 0x11 | SCROLL | A→PC | `f32 wheel_x, f32 wheel_y, f32 cursor_x, f32 cursor_y` |
 | 0x12 | KEY    | A→PC | `u8 kind, u16 code, u8 down` (kind: 0 virtual key, 1 UTF-16 code unit) |

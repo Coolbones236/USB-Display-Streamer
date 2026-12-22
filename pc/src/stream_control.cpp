@@ -114,7 +114,8 @@ bool readStreamConfig(const std::string& path, StreamConfig& config, std::string
     if (equals == std::string::npos) return fail(line, "expected key=value");
     const std::string key = trim(line.substr(0, equals));
     const std::string value = trim(line.substr(equals + 1));
-    const bool displayKey = (key == "display_name" || key == "monitor_match") &&
+    const bool displayKey =
+        (key == "display_name" || key == "monitor_match" || key == "match_tablet_mode") &&
         (section.empty() || section == "display" || section == "stream");
     const bool netKey = (key == "port" || key == "bind_address") &&
         (section.empty() || section == "net");
@@ -129,7 +130,12 @@ bool readStreamConfig(const std::string& path, StreamConfig& config, std::string
     int number = 0;
     bool flag = false;
     if (displayKey) {
-      parsed.displayName = value;
+      if (key == "match_tablet_mode") {
+        if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+        parsed.matchTabletMode = flag;
+      } else {
+        parsed.displayName = value;
+      }
     } else if (netKey) {
       if (key == "port") {
         if (!parseInteger(value, number)) return fail(key, "expected an integer");
@@ -192,14 +198,16 @@ bool writeStreamConfig(const std::string& path, const StreamConfig& config, std:
     }
   }
 
-  bool hasDisplay = false, hasPort = false, hasBind = false, hasWidth = false, hasHeight = false,
-       hasBitrate = false, hasFps = false, hasCodec = false, hasEncoder = false, hasAudio = false;
+  bool hasDisplay = false, hasMatchTablet = false, hasPort = false, hasBind = false,
+       hasWidth = false, hasHeight = false, hasBitrate = false, hasFps = false,
+       hasCodec = false, hasEncoder = false, hasAudio = false;
   const std::string widthValue = std::to_string(config.width);
   const std::string heightValue = std::to_string(config.height);
   const std::string portValue = std::to_string(config.port);
   const std::string bitrateValue = std::to_string(config.bitrateKbps);
   const std::string fpsValue = std::to_string(config.fps);
   const std::string audioValue = config.audioEnabled ? "true" : "false";
+  const std::string matchTabletValue = config.matchTabletMode ? "true" : "false";
   std::string section;
   for (auto& line : lines) {
     const std::string content = trim(line);
@@ -216,6 +224,9 @@ bool writeStreamConfig(const std::string& path, const StreamConfig& config, std:
     if (section == "display" && (key == "display_name" || key == "monitor_match")) {
       value = &config.displayName;
       found = &hasDisplay;
+    } else if (section == "display" && key == "match_tablet_mode") {
+      value = &matchTabletValue;
+      found = &hasMatchTablet;
     } else if (section == "net" && key == "port") {
       value = &portValue;
       found = &hasPort;
@@ -257,9 +268,11 @@ bool writeStreamConfig(const std::string& path, const StreamConfig& config, std:
     if (!lines.empty() && !lines.back().empty()) lines.emplace_back();
     lines.emplace_back(std::string("[") + name + "]");
   };
-  if (!hasDisplay) {
+  if (!hasDisplay || (!hasMatchTablet && config.matchTabletMode)) {
     appendSection("display");
-    lines.emplace_back("monitor_match = " + config.displayName);
+    if (!hasDisplay) lines.emplace_back("monitor_match = " + config.displayName);
+    if (!hasMatchTablet && config.matchTabletMode)
+      lines.emplace_back("match_tablet_mode = true");
   }
   if (!hasPort || (!hasBind && config.bindAddress != "127.0.0.1")) {
     appendSection("net");

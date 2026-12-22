@@ -120,6 +120,27 @@ int main() {
   }
   std::filesystem::remove(tokenPath);
 
+  // 1b. Verify AES-128-GCM key derivation, encrypt/decrypt round-trip, and tamper detection.
+  {
+    const uint8_t salt[auth::kCryptoSaltBytes] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    auth::Token key{};
+    if (!auth::deriveSessionKey(created, salt, sizeof(salt), key)) return 19;
+    auth::AesGcm gcm;
+    if (!gcm.init(key)) return 20;
+    const std::vector<uint8_t> plain = proto::makeFrame(proto::PING, 0, 1234, salt, 8);
+    std::vector<uint8_t> cipher, decrypted;
+    if (!gcm.encrypt(0, 7, plain.data(), plain.size(), cipher) ||
+        cipher.size() != plain.size() + auth::kGcmTagBytes ||
+        !gcm.decrypt(0, 7, cipher.data(), cipher.size(), decrypted) ||
+        decrypted != plain) {
+      return 21;
+    }
+    cipher[0] ^= 0xFF;
+    if (gcm.decrypt(0, 7, cipher.data(), cipher.size(), decrypted)) {
+      return 22;  // tampered ciphertext must fail authentication
+    }
+  }
+
   WSADATA wsa{};
   if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 1;
   const int port = availablePort();
@@ -174,8 +195,9 @@ int main() {
     if (!rejected || ready.load()) { server.stop(); WSACleanup(); return 18; }
   }
 
-  // 4. Client with valid pairing token waits briefly for stream readiness, connects,
-  //    and disconnects cleanly on server.stop().
+  // 4. Client with valid pairing token waits briefly for stream readiness, connects with
+  //    forced AES-128-GCM encryption, verifies CRYPTO_INIT + encrypted CONFIG, and closes cleanly.
+  server.setForceEncryption(true);
   std::thread markReady([&] {
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     streamReady = true;
@@ -184,7 +206,8 @@ int main() {
   if (client == INVALID_SOCKET) { markReady.join(); server.stop(); WSACleanup(); return 4; }
   std::vector<uint8_t> hello = {0x80, 0x07, 0x38, 0x04, 60, 0, 1};
   hello.insert(hello.end(), created.begin(), created.end());
-  sendFrame(client, proto::makeFrame(proto::HELLO, 0, 0, hello.data(), (uint32_t)hello.size()));
+  sendFrame(client, proto::makeFrame(proto::HELLO, proto::FLAG_HELLO_CRYPTO, 0,
+                                     hello.data(), (uint32_t)hello.size()));
 
   const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (!ready && std::chrono::steady_clock::now() < readyDeadline)
@@ -195,6 +218,63 @@ int main() {
     server.stop();
     WSACleanup();
     return 5;
+  }
+
+  // Read CRYPTO_INIT + first encrypted ENC_FRAME (CONFIG) and decrypt it.
+  auto recvExact = [](SOCKET s, uint8_t* dst, size_t n) -> bool {
+    size_t got = 0;
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (got < n && std::chrono::steady_clock::now() < dl) {
+      int r = recv(s, reinterpret_cast<char*>(dst + got), static_cast<int>(n - got), 0);
+      if (r > 0) got += static_cast<size_t>(r);
+      else if (r == 0 || WSAGetLastError() != WSAETIMEDOUT) return false;
+    }
+    return got == n;
+  };
+  proto::Header ch{};
+  uint8_t cpay[1 + auth::kCryptoSaltBytes]{};
+  if (!recvExact(client, reinterpret_cast<uint8_t*>(&ch), sizeof(ch)) ||
+      ch.magic != proto::kMagic || ch.type != proto::CRYPTO_INIT ||
+      ch.length != sizeof(cpay) || !recvExact(client, cpay, sizeof(cpay)) ||
+      cpay[0] != proto::CIPHER_AES_128_GCM) {
+    closesocket(client);
+    server.stop();
+    WSACleanup();
+    return 23;
+  }
+  auth::Token sessionKey{};
+  auth::AesGcm clientGcm;
+  if (!auth::deriveSessionKey(created, cpay + 1, auth::kCryptoSaltBytes, sessionKey) ||
+      !clientGcm.init(sessionKey)) {
+    closesocket(client);
+    server.stop();
+    WSACleanup();
+    return 24;
+  }
+  proto::Header eh{};
+  if (!recvExact(client, reinterpret_cast<uint8_t*>(&eh), sizeof(eh)) ||
+      eh.magic != proto::kMagic || eh.type != proto::ENC_FRAME || eh.length <= auth::kGcmTagBytes) {
+    closesocket(client);
+    server.stop();
+    WSACleanup();
+    return 25;
+  }
+  std::vector<uint8_t> encBuf(eh.length), decBuf;
+  if (!recvExact(client, encBuf.data(), encBuf.size()) ||
+      !clientGcm.decrypt(0, 0, encBuf.data(), encBuf.size(), decBuf) ||
+      decBuf.size() < proto::kHeaderSize) {
+    closesocket(client);
+    server.stop();
+    WSACleanup();
+    return 26;
+  }
+  proto::Header innerCfg{};
+  std::memcpy(&innerCfg, decBuf.data(), sizeof(innerCfg));
+  if (innerCfg.magic != proto::kMagic || innerCfg.type != proto::CONFIG || innerCfg.length != 13) {
+    closesocket(client);
+    server.stop();
+    WSACleanup();
+    return 27;
   }
 
   const auto start = std::chrono::steady_clock::now();

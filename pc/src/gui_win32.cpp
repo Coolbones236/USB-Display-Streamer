@@ -1,11 +1,15 @@
 #include "gui_win32.h"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <deque>
 #include <functional>
@@ -49,14 +53,20 @@ constexpr int kSaveId = 1012;
 constexpr int kAdbId = 1013;
 constexpr int kViewerId = 1014;
 constexpr int kHideTrayId = 1017;
+constexpr int kMatchTabletId = 1018;
+constexpr int kDisplaySettingsId = 1019;
+constexpr int kCopyTokenId = 1020;
+constexpr int kAutoStartId = 1021;
 
 constexpr UINT kTrayShowId = 2001;
 constexpr UINT kTrayStartId = 2002;
 constexpr UINT kTrayStopId = 2003;
 constexpr UINT kTrayExitId = 2004;
 
-constexpr int kBaseClientWidth = 620;
-constexpr int kBaseClientHeight = 585;
+constexpr int kBaseClientWidth = 640;
+constexpr int kBaseClientHeight = 655;
+constexpr wchar_t kRunRegKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kRunRegValue[] = L"USBDisplayStreamer";
 std::mutex configFileMutex;
 
 const wchar_t* const kEncoderOptions[] = {L"auto", L"nvenc", L"amf", L"qsv", L"mf", L"software"};
@@ -77,17 +87,20 @@ struct ScriptResultQueue {
 
 struct WindowData {
   std::string configPath;
+  std::string pairingTokenHex;
   StreamConfig config;
   StreamConfig activeConfig;
   HostControlState* state = nullptr;
   std::atomic<bool>* processRunning = nullptr;
   UINT dpi = 96;
   HFONT font = nullptr;
+  HICON appIcon = nullptr;
   bool trayAdded = false;
   HWND display = nullptr;
   HWND refreshDisplays = nullptr;
   HWND width = nullptr;
   HWND height = nullptr;
+  HWND matchTablet = nullptr;
   HWND port = nullptr;
   HWND bitrate = nullptr;
   HWND fps = nullptr;
@@ -95,14 +108,18 @@ struct WindowData {
   HWND encoder = nullptr;
   HWND lanMode = nullptr;
   HWND audioEnabled = nullptr;
+  HWND autoStart = nullptr;
   HWND start = nullptr;
   HWND stop = nullptr;
   HWND save = nullptr;
   HWND adbCheck = nullptr;
   HWND viewer = nullptr;
+  HWND displaySettings = nullptr;
+  HWND copyToken = nullptr;
   HWND hideTray = nullptr;
   HWND status = nullptr;
   HWND connection = nullptr;
+  HWND lanInfo = nullptr;
   HWND encoderValue = nullptr;
   HWND fpsValue = nullptr;
   HWND bitrateValue = nullptr;
@@ -265,6 +282,7 @@ bool readControls(WindowData& data, StreamConfig& config, std::wstring& error) {
   const bool lanChecked = SendMessageW(data.lanMode, BM_GETCHECK, 0, 0) == BST_CHECKED;
   config.bindAddress = lanChecked ? "0.0.0.0" : "127.0.0.1";
   config.audioEnabled = SendMessageW(data.audioEnabled, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  config.matchTabletMode = SendMessageW(data.matchTablet, BM_GETCHECK, 0, 0) == BST_CHECKED;
   return true;
 }
 
@@ -335,6 +353,142 @@ std::wstring normalizeNewlines(const std::wstring& text) {
   return out;
 }
 
+HICON createAppIcon() {
+  constexpr int kSize = 32;
+  BITMAPV5HEADER bi{};
+  bi.bV5Size = sizeof(bi);
+  bi.bV5Width = kSize;
+  bi.bV5Height = -kSize;
+  bi.bV5Planes = 1;
+  bi.bV5BitCount = 32;
+  bi.bV5Compression = BI_BITFIELDS;
+  bi.bV5RedMask = 0x00FF0000;
+  bi.bV5GreenMask = 0x0000FF00;
+  bi.bV5BlueMask = 0x000000FF;
+  bi.bV5AlphaMask = 0xFF000000;
+
+  void* bits = nullptr;
+  HDC hdc = GetDC(nullptr);
+  HBITMAP colorBmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS,
+                                      &bits, nullptr, 0);
+  if (hdc) ReleaseDC(nullptr, hdc);
+  if (!colorBmp || !bits) return LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+
+  auto* px = static_cast<uint32_t*>(bits);
+  auto fillRect = [&](int x0, int y0, int x1, int y1, uint32_t argb) {
+    for (int y = y0; y < y1; ++y) {
+      for (int x = x0; x < x1; ++x) {
+        if (x >= 0 && x < kSize && y >= 0 && y < kSize) px[y * kSize + x] = argb;
+      }
+    }
+  };
+  fillRect(0, 0, kSize, kSize, 0x00000000u);
+  // Dark rounded slate tablet/monitor bezel
+  fillRect(2, 5, 30, 25, 0xFF1E2430u);
+  fillRect(4, 7, 28, 23, 0xFF2D7FF9u);  // crisp blue display screen
+  fillRect(6, 9, 20, 21, 0xFF3DD68Cu);  // teal streaming pane accent
+  fillRect(11, 25, 21, 27, 0xFF8A94A6u);  // stand neck
+  fillRect(8, 27, 24, 29, 0xFF5D6778u);   // stand base
+
+  HBITMAP maskBmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
+  ICONINFO ii{};
+  ii.fIcon = TRUE;
+  ii.hbmColor = colorBmp;
+  ii.hbmMask = maskBmp;
+  HICON icon = CreateIconIndirect(&ii);
+  DeleteObject(colorBmp);
+  if (maskBmp) DeleteObject(maskBmp);
+  return icon ? icon : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+}
+
+bool isAutoStartEnabled() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegKey, 0, KEY_READ, &key) != ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD type = 0;
+  DWORD size = 0;
+  const bool exists =
+      RegQueryValueExW(key, kRunRegValue, nullptr, &type, nullptr, &size) == ERROR_SUCCESS &&
+      (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t);
+  RegCloseKey(key);
+  return exists;
+}
+
+bool setAutoStartEnabled(bool enable) {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunRegKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                      nullptr) != ERROR_SUCCESS) {
+    return false;
+  }
+  LSTATUS status = ERROR_SUCCESS;
+  if (enable) {
+    const std::wstring exe = modulePath();
+    if (exe.empty()) {
+      RegCloseKey(key);
+      return false;
+    }
+    const std::wstring cmd = quote(exe) + L" --minimized";
+    status = RegSetValueExW(key, kRunRegValue, 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(cmd.c_str()),
+                            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+  } else {
+    status = RegDeleteValueW(key, kRunRegValue);
+    if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
+  }
+  RegCloseKey(key);
+  return status == ERROR_SUCCESS;
+}
+
+std::wstring detectLanIpv4Summary(int port) {
+  char hostName[256]{};
+  if (gethostname(hostName, sizeof(hostName)) != 0) return L"Unavailable";
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* res = nullptr;
+  if (getaddrinfo(hostName, nullptr, &hints, &res) != 0 || !res) return L"Unavailable";
+  std::set<std::string> ips;
+  for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
+    const auto* sin = reinterpret_cast<const sockaddr_in*>(p->ai_addr);
+    char buf[INET_ADDRSTRLEN]{};
+    if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+      std::string ip(buf);
+      if (ip.rfind("127.", 0) != 0 && ip.rfind("169.254.", 0) != 0) ips.insert(std::move(ip));
+    }
+  }
+  freeaddrinfo(res);
+  if (ips.empty()) return L"127.0.0.1:" + std::to_wstring(port) + L" (USB only)";
+  std::wstring out;
+  int count = 0;
+  for (const auto& ip : ips) {
+    if (count++ > 0) out += L", ";
+    out += toWide(ip) + L":" + std::to_wstring(port);
+    if (count >= 2) break;
+  }
+  return out + L" (AES-128-GCM)";
+}
+
+bool copyTextToClipboard(HWND owner, const std::wstring& text) {
+  if (!OpenClipboard(owner)) return false;
+  EmptyClipboard();
+  const std::size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+  if (!mem) {
+    CloseClipboard();
+    return false;
+  }
+  void* dst = GlobalLock(mem);
+  if (dst) {
+    std::memcpy(dst, text.c_str(), bytes);
+    GlobalUnlock(mem);
+  }
+  const bool ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+  if (!ok) GlobalFree(mem);
+  CloseClipboard();
+  return ok;
+}
+
 void addTrayIcon(HWND window, WindowData& data) {
   if (data.trayAdded) return;
   NOTIFYICONDATAW nid{};
@@ -343,7 +497,7 @@ void addTrayIcon(HWND window, WindowData& data) {
   nid.uID = kTrayIconId;
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
   nid.uCallbackMessage = kTrayIconMsg;
-  nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));  // IDI_APPLICATION
+  nid.hIcon = data.appIcon ? data.appIcon : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
   wcscpy_s(nid.szTip, L"USB Display Streamer");
   if (Shell_NotifyIconW(NIM_ADD, &nid)) {
     data.trayAdded = true;
@@ -576,11 +730,17 @@ void createControls(HWND window, WindowData& data) {
   addLabel(data, window, L"Resolution (W x H)", 24, 54, 130);
   data.width = addControl(data, window, L"EDIT", L"",
                           WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                          164, 54, 92, 24, kWidthId);
-  addLabel(data, window, L"x", 262, 54, 16);
+                          164, 54, 88, 24, kWidthId);
+  addLabel(data, window, L"x", 258, 54, 14);
   data.height = addControl(data, window, L"EDIT", L"",
                            WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                           280, 54, 92, 24, kHeightId);
+                           274, 54, 88, 24, kHeightId);
+  data.matchTablet = addControl(data, window, L"BUTTON", L"Match Tablet Size",
+                                BS_AUTOCHECKBOX | WS_TABSTOP,
+                                378, 54, 140, 24, kMatchTabletId);
+  data.displaySettings = addControl(data, window, L"BUTTON", L"Display...",
+                                    BS_PUSHBUTTON | WS_TABSTOP,
+                                    526, 53, 90, 26, kDisplaySettingsId);
 
   addLabel(data, window, L"Port", 24, 88, 130);
   data.port = addControl(data, window, L"EDIT", L"",
@@ -589,7 +749,7 @@ void createControls(HWND window, WindowData& data) {
   addLabel(data, window, L"Bitrate (kbps)", 296, 88, 100);
   data.bitrate = addControl(data, window, L"EDIT", L"",
                             WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                            404, 88, 106, 24, kBitrateId);
+                            404, 88, 110, 24, kBitrateId);
 
   addLabel(data, window, L"Frame rate (FPS)", 24, 122, 130);
   data.fps = addControl(data, window, L"EDIT", L"",
@@ -598,7 +758,7 @@ void createControls(HWND window, WindowData& data) {
   addLabel(data, window, L"Codec", 296, 122, 100);
   data.codec = addControl(data, window, L"COMBOBOX", L"",
                           CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                          404, 122, 106, 120, kCodecId);
+                          404, 122, 110, 120, kCodecId);
   SendMessageW(data.codec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"h264"));
   SendMessageW(data.codec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"hevc"));
 
@@ -614,54 +774,66 @@ void createControls(HWND window, WindowData& data) {
                                  296, 156, 145, 24, kAudioId);
   data.lanMode = addControl(data, window, L"BUTTON", L"Allow LAN / Wi-Fi",
                             BS_AUTOCHECKBOX | WS_TABSTOP,
-                            450, 156, 146, 24, kLanModeId);
+                            450, 156, 166, 24, kLanModeId);
+
+  data.autoStart = addControl(data, window, L"BUTTON", L"Start with Windows (minimized to tray)",
+                              BS_AUTOCHECKBOX | WS_TABSTOP,
+                              164, 186, 290, 24, kAutoStartId);
 
   data.start = addControl(data, window, L"BUTTON", L"Start Stream",
                           BS_PUSHBUTTON | WS_TABSTOP,
-                          24, 198, 124, 32, kStartId);
+                          24, 218, 124, 32, kStartId);
   data.stop = addControl(data, window, L"BUTTON", L"Stop Stream",
                          BS_PUSHBUTTON | WS_TABSTOP,
-                         156, 198, 124, 32, kStopId);
+                         156, 218, 124, 32, kStopId);
   data.save = addControl(data, window, L"BUTTON", L"Apply && Save",
                          BS_PUSHBUTTON | WS_TABSTOP,
-                         288, 198, 140, 32, kSaveId);
+                         288, 218, 140, 32, kSaveId);
   data.hideTray = addControl(data, window, L"BUTTON", L"Minimize to Tray",
                              BS_PUSHBUTTON | WS_TABSTOP,
-                             436, 198, 160, 32, kHideTrayId);
+                             436, 218, 180, 32, kHideTrayId);
 
   data.adbCheck = addControl(data, window, L"BUTTON", L"Run ADB Check",
                              BS_PUSHBUTTON | WS_TABSTOP,
-                             24, 240, 180, 32, kAdbId);
+                             24, 260, 165, 32, kAdbId);
   data.viewer = addControl(data, window, L"BUTTON", L"Launch Android Viewer",
                            BS_PUSHBUTTON | WS_TABSTOP,
-                           212, 240, 216, 32, kViewerId);
+                           197, 260, 200, 32, kViewerId);
+  data.copyToken = addControl(data, window, L"BUTTON", L"Copy Pairing Token",
+                              BS_PUSHBUTTON | WS_TABSTOP,
+                              405, 260, 211, 32, kCopyTokenId);
 
-  addLabel(data, window, L"Status", 24, 286, 90);
+  addLabel(data, window, L"Status", 24, 306, 90);
   data.connection = addControl(data, window, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE,
-                               120, 286, 476, 22);
+                               120, 306, 496, 22);
 
-  addLabel(data, window, L"Backend", 24, 314, 90);
+  addLabel(data, window, L"LAN Target", 24, 334, 90);
+  data.lanInfo = addControl(data, window, L"STATIC",
+                            detectLanIpv4Summary(data.config.port).c_str(),
+                            SS_LEFT | SS_CENTERIMAGE, 120, 334, 496, 22);
+
+  addLabel(data, window, L"Backend", 24, 362, 90);
   data.encoderValue = addControl(data, window, L"STATIC", L"--", SS_LEFT | SS_CENTERIMAGE,
-                                 120, 314, 476, 22);
+                                 120, 362, 496, 22);
 
-  addLabel(data, window, L"Live FPS", 24, 342, 90);
+  addLabel(data, window, L"Live FPS", 24, 390, 90);
   data.fpsValue = addControl(data, window, L"STATIC", L"-- fps", SS_LEFT | SS_CENTERIMAGE,
-                             120, 342, 130, 22);
-  addLabel(data, window, L"Bitrate", 280, 342, 80);
+                             120, 390, 130, 22);
+  addLabel(data, window, L"Bitrate", 280, 390, 80);
   data.bitrateValue = addControl(data, window, L"STATIC", L"-- Mbps", SS_LEFT | SS_CENTERIMAGE,
-                                 370, 342, 160, 22);
+                                 370, 390, 180, 22);
 
-  addLabel(data, window, L"RTT", 24, 368, 90);
+  addLabel(data, window, L"RTT", 24, 416, 90);
   data.rttValue = addControl(data, window, L"STATIC", L"-- ms", SS_LEFT | SS_CENTERIMAGE,
-                             120, 368, 130, 22);
-  addLabel(data, window, L"Dropped", 280, 368, 80);
+                             120, 416, 130, 22);
+  addLabel(data, window, L"Dropped", 280, 416, 80);
   data.droppedValue = addControl(data, window, L"STATIC", L"0", SS_LEFT | SS_CENTERIMAGE,
-                                 370, 368, 160, 22);
+                                 370, 416, 180, 22);
 
-  addLabel(data, window, L"Activity Log", 24, 398, 120);
+  addLabel(data, window, L"Activity Log", 24, 446, 120);
   data.status = addControl(data, window, L"EDIT", L"Ready.",
                            WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-                           24, 424, 572, 140);
+                           24, 472, 592, 162);
 
   populateDisplays(data, false);
   setText(data.width, std::to_wstring(data.config.width));
@@ -683,6 +855,10 @@ void createControls(HWND window, WindowData& data) {
                data.config.audioEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(data.lanMode, BM_SETCHECK,
                data.config.bindAddress != "127.0.0.1" ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(data.matchTablet, BM_SETCHECK,
+               data.config.matchTabletMode ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(data.autoStart, BM_SETCHECK,
+               isAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 void rebuildForDpi(HWND window, WindowData& data, UINT newDpi) {
@@ -708,6 +884,35 @@ void handleCommand(HWND window, WindowData& data, int id) {
     setStatus(data, L"Refreshed display list.");
     return;
   }
+  if (id == kDisplaySettingsId) {
+    ShellExecuteW(window, L"open", L"ms-settings:display", nullptr, nullptr, SW_SHOWNORMAL);
+    setStatus(data, L"Opened Windows Display Settings.");
+    return;
+  }
+  if (id == kCopyTokenId) {
+    if (data.pairingTokenHex.empty()) {
+      setStatus(data, L"Pairing token is not available.");
+      return;
+    }
+    if (copyTextToClipboard(window, toWide(data.pairingTokenHex))) {
+      const std::wstring prefix = toWide(data.pairingTokenHex.substr(0, 4));
+      setStatus(data, L"Copied pairing token (" + prefix + L"...) to clipboard.");
+    } else {
+      setStatus(data, L"Could not copy pairing token to clipboard.");
+    }
+    return;
+  }
+  if (id == kAutoStartId) {
+    const bool enable = SendMessageW(data.autoStart, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (setAutoStartEnabled(enable)) {
+      setStatus(data, enable ? L"Enabled Start with Windows (minimized to tray)."
+                             : L"Disabled Start with Windows.");
+    } else {
+      SendMessageW(data.autoStart, BM_SETCHECK, enable ? BST_UNCHECKED : BST_CHECKED, 0);
+      setStatus(data, L"Could not update Windows startup setting.");
+    }
+    return;
+  }
   if (id == kHideTrayId) {
     addTrayIcon(window, data);
     ShowWindow(window, SW_HIDE);
@@ -731,6 +936,7 @@ void handleCommand(HWND window, WindowData& data, int id) {
     }
     data.config = current;
     data.activeConfig = current;
+    setText(data.lanInfo, detectLanIpv4Summary(current.port));
     data.state->requestApply(current);
     data.state->requestStart();
     setStatus(data, L"Starting stream with current settings...");
@@ -746,6 +952,7 @@ void handleCommand(HWND window, WindowData& data, int id) {
     }
     data.config = current;
     data.activeConfig = current;
+    setText(data.lanInfo, detectLanIpv4Summary(current.port));
     data.state->requestApply(current);
     setStatus(data, L"Applying settings live and saving config.ini...");
     const std::string path = data.configPath;
@@ -849,6 +1056,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_CREATE: {
       const UINT dpi = GetDpiForWindow(window);
       data->dpi = dpi ? dpi : 96;
+      data->appIcon = createAppIcon();
+      if (data->appIcon) {
+        SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(data->appIcon));
+        SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(data->appIcon));
+      }
       createControls(window, *data);
       addTrayIcon(window, *data);
       SetTimer(window, kTimerId, kTimerPeriodMs, nullptr);
@@ -856,10 +1068,6 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     }
     case WM_SIZE:
-      if (wParam == SIZE_MINIMIZED && data->trayAdded) {
-        ShowWindow(window, SW_HIDE);
-        return 0;
-      }
       break;
     case kTrayIconMsg:
       if (lParam == WM_LBUTTONDBLCLK) {
@@ -944,6 +1152,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       return 0;
     }
     case WM_CLOSE:
+      data->state->requestStop();
+      data->processRunning->store(false, std::memory_order_release);
       DestroyWindow(window);
       return 0;
     case WM_DESTROY:
@@ -952,6 +1162,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       if (data->font) {
         DeleteObject(data->font);
         data->font = nullptr;
+      }
+      if (data->appIcon) {
+        DestroyIcon(data->appIcon);
+        data->appIcon = nullptr;
       }
       data->state->requestStop();
       data->processRunning->store(false, std::memory_order_release);
@@ -971,7 +1185,8 @@ bool focusExistingWindow() {
 }
 
 int run(const std::string& configPath, StreamConfig config, HostControlState& state,
-        std::atomic<bool>& processRunning) {
+        std::atomic<bool>& processRunning, const std::string& pairingTokenHex,
+        bool startMinimized) {
   HINSTANCE instance = GetModuleHandleW(nullptr);
   WNDCLASSEXW windowClass{};
   windowClass.cbSize = sizeof(windowClass);
@@ -987,6 +1202,7 @@ int run(const std::string& configPath, StreamConfig config, HostControlState& st
 
   WindowData data;
   data.configPath = configPath;
+  data.pairingTokenHex = pairingTokenHex;
   data.config = std::move(config);
   data.activeConfig = data.config;
   data.state = &state;
@@ -1014,8 +1230,12 @@ int run(const std::string& configPath, StreamConfig config, HostControlState& st
                  actualRect.bottom - actualRect.top, SWP_NOMOVE | SWP_NOZORDER);
   }
 
-  ShowWindow(window, SW_SHOWNORMAL);
-  UpdateWindow(window);
+  if (startMinimized && data.trayAdded) {
+    ShowWindow(window, SW_HIDE);
+  } else {
+    ShowWindow(window, SW_SHOWNORMAL);
+    UpdateWindow(window);
+  }
 
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
