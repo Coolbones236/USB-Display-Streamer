@@ -1,10 +1,10 @@
 END USER LICENSE AGREEMENT (EULA)
-[Application Name]
+USB Display Streamer
 Copyright (c) 2026 Obinyx Labs (David Fernandez). All rights reserved.
 
 IMPORTANT — READ CAREFULLY: This End User License Agreement ("Agreement") is a 
 legal agreement between you ("User") and Obinyx Labs ("Licensor") governing 
-your download, installation, and use of [USB-Display-Streamer], including its
+your download, installation, and use of USB Display Streamer, including its
 compiled executables, user interface, documentation, and associated visual or 
 audio assets (collectively, the "Software").
 
@@ -38,7 +38,7 @@ You may not, and may not permit any third party to:
 3. INTELLECTUAL PROPERTY & BRANDING
 Obinyx Labs retains all right, title, and interest in and to the Software, 
 including all copyrights, trade secrets, and other intellectual property 
-rights. Obinyx Labs™, the Obinyx Labs logo, and [USB-Display-Streamer]™ are 
+rights. Obinyx Labs™, the Obinyx Labs logo, and USB Display Streamer™ are 
 trademarks of Obinyx Labs. This Agreement grants you no right or license to 
 use any Obinyx Labs trademarks, logos, or branding.
 

@@ -36,6 +36,10 @@ static uint64_t nowUs() {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
 }
 
+#ifndef USB_DISPLAY_VERSION
+#define USB_DISPLAY_VERSION "1.0.0"
+#endif
+
 static void printMonitors() {
   for (auto& m : display::list()) {
     std::wprintf(L"%s  \"%s\"  %s%s  rect=(%ld,%ld)-(%ld,%ld)\n", m.gdiName.c_str(),
@@ -75,6 +79,10 @@ int main(int argc, char** argv) {
   bool startMinimized = false;
   std::string requestedSerial;
   for (int i = 1; i < argc; ++i) {
+    if (!std::strcmp(argv[i], "--version")) {
+      std::printf("usb-display %s\n", USB_DISPLAY_VERSION);
+      return 0;
+    }
     if (!std::strcmp(argv[i], "--list")) { printMonitors(); return 0; }
     if (!std::strcmp(argv[i], "--minimized")) { startMinimized = true; continue; }
     if (!std::strcmp(argv[i], "--config") && i + 1 < argc) {

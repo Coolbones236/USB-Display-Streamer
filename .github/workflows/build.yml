@@ -124,9 +124,15 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           New-Item -ItemType Directory -Force dist/scripts | Out-Null
-          Copy-Item pc/build/Release/* dist/ -Recurse
+          Get-ChildItem -Path pc/build/Release -File | Where-Object {
+            $_.Extension -notin @('.pdb', '.exp', '.lib', '.iobj', '.ipdb')
+          } | Copy-Item -Destination dist/
           Copy-Item config.ini dist/
           Copy-Item README.md dist/
+          Copy-Item Installation.md dist/
+          Copy-Item CHANGELOG.md dist/
+          Copy-Item License.md dist/
+          Copy-Item THIRD_PARTY_NOTICES.md dist/
           Copy-Item launch.bat dist/
           Copy-Item scripts/install-and-run.ps1 dist/scripts/
           Copy-Item scripts/run.ps1 dist/scripts/
@@ -155,26 +161,49 @@ jobs:
       - name: Assemble plug-and-play release bundle
         shell: bash
         run: |
+          RELEASE_ASSETS=()
           if [ -f apks/release/app-release.apk ]; then
             cp apks/release/app-release.apk bundle/app-release.apk
+            cp apks/release/app-release.apk ./app-release.apk
+            RELEASE_ASSETS+=(app-release.apk)
           elif [ -f apks/app-release.apk ]; then
             cp apks/app-release.apk bundle/app-release.apk
+            cp apks/app-release.apk ./app-release.apk
+            RELEASE_ASSETS+=(app-release.apk)
           fi
           if [ -f apks/debug/app-debug.apk ]; then
             cp apks/debug/app-debug.apk bundle/app-debug.apk
+            cp apks/debug/app-debug.apk ./app-debug.apk
+            RELEASE_ASSETS+=(app-debug.apk)
           elif [ -f apks/app-debug.apk ]; then
             cp apks/app-debug.apk bundle/app-debug.apk
+            cp apks/app-debug.apk ./app-debug.apk
+            RELEASE_ASSETS+=(app-debug.apk)
           fi
-          (cd bundle && zip -r ../usb-display-bundle.zip .)
+
+          BUNDLE_NAME="usb-display-bundle.zip"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            BUNDLE_NAME="usb-display-${GITHUB_REF_NAME}-bundle.zip"
+          fi
+          (cd bundle && zip -r "../${BUNDLE_NAME}" .)
+          RELEASE_ASSETS=("${BUNDLE_NAME}" "${RELEASE_ASSETS[@]}")
+          sha256sum "${RELEASE_ASSETS[@]}" > SHA256SUMS.txt
+          echo "BUNDLE_NAME=${BUNDLE_NAME}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: usb-display-bundle
-          path: usb-display-bundle.zip
+          path: |
+            usb-display-*.zip
+            SHA256SUMS.txt
       - name: Publish GitHub Release on version tags
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" usb-display-bundle.zip \
+          FILES=("${BUNDLE_NAME}" "SHA256SUMS.txt")
+          [ -f app-release.apk ] && FILES+=(app-release.apk)
+          [ -f app-debug.apk ] && FILES+=(app-debug.apk)
+          gh release create "${GITHUB_REF_NAME}" "${FILES[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "USB Display Streamer ${GITHUB_REF_NAME}" \
             --generate-notes

@@ -25,6 +25,10 @@
 
 #include "display_manager.h"
 
+#ifndef USB_DISPLAY_VERSION
+#define USB_DISPLAY_VERSION "1.0.0"
+#endif
+
 namespace gui_win32 {
 namespace {
 
@@ -498,7 +502,8 @@ void addTrayIcon(HWND window, WindowData& data) {
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
   nid.uCallbackMessage = kTrayIconMsg;
   nid.hIcon = data.appIcon ? data.appIcon : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
-  wcscpy_s(nid.szTip, L"USB Display Streamer");
+  const std::wstring trayTip = L"USB Display Streamer v" + toWide(USB_DISPLAY_VERSION);
+  wcsncpy_s(nid.szTip, trayTip.c_str(), _TRUNCATE);
   if (Shell_NotifyIconW(NIM_ADD, &nid)) {
     data.trayAdded = true;
   }
@@ -1213,8 +1218,9 @@ int run(const std::string& configPath, StreamConfig config, HostControlState& st
   RECT rect{0, 0, scale(kBaseClientWidth, systemDpi), scale(kBaseClientHeight, systemDpi)};
   AdjustWindowRectExForDpi(&rect, style, FALSE, 0, systemDpi);
 
+  const std::wstring windowTitle = L"USB Display Stream Control v" + toWide(USB_DISPLAY_VERSION);
   HWND window = CreateWindowExW(
-      0, kWindowClass, L"USB Display Stream Control", style, CW_USEDEFAULT, CW_USEDEFAULT,
+      0, kWindowClass, windowTitle.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
       rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance, &data);
   if (!window) {
     processRunning.store(false, std::memory_order_release);

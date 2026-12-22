@@ -2,7 +2,7 @@
 
 **Use an Android tablet as a plug-and-play, low-latency extra monitor for a Windows PC.**
 
-![Status](https://img.shields.io/badge/status-active%20WIP-blue)
+![Version](https://img.shields.io/badge/release-v1.0.0-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%E2%86%92%20Android%207.0%2B-blue)
 ![Encoder](https://img.shields.io/badge/encoder-NVENC%20%7C%20AMF%20%7C%20QSV%20%7C%20MF%20%7C%20x264-76B900)
 ![Transport](https://img.shields.io/badge/transport-USB%20%7C%20Encrypted%20LAN-lightgrey)

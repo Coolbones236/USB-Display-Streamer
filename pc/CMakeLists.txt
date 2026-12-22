@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(usb-display CXX)
+project(usb-display VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,7 +26,8 @@ target_link_libraries(usb-display PRIVATE
   ${FFMPEG_LIBRARIES}
   d3d11 dxgi ws2_32 user32 gdi32 shell32 ole32 advapi32 bcrypt)
 target_compile_definitions(usb-display PRIVATE
-  WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+  WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00
+  USB_DISPLAY_VERSION="${PROJECT_VERSION}")
 
 include(CTest)
 if(BUILD_TESTING)
