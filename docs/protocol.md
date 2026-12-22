@@ -24,6 +24,7 @@ forwards to the PC. All integers are **little-endian**.
 | 0x04 | PING   | both | `u64 echo_token` (sender's pts_us) |
 | 0x05 | PONG   | both | same payload as the PING it answers |
 | 0x06 | REQ_IDR| A→PC | empty. Android asks for a keyframe (after decoder reset / corruption) |
+| 0x07 | REJECT | PC→A | `u8 reason_code` (`1=ERR_BAD_TOKEN, 2=ERR_CODEC_MISMATCH, 3=ERR_PROTOCOL_VERSION, 4=ERR_DISPLAY_INIT, 5=ERR_SERVER_STOPPED`) + optional UTF-8 detail |
 | 0x10 | TOUCH  | A→PC | legacy `u8 count` then `count` x 16-byte events |
 | 0x11 | SCROLL | A→PC | `f32 wheel_x, f32 wheel_y, f32 cursor_x, f32 cursor_y` |
 | 0x12 | KEY    | A→PC | `u8 kind, u16 code, u8 down` (kind: 0 virtual key, 1 UTF-16 code unit) |
@@ -73,11 +74,12 @@ Dimensions are limited to 256x256.
 
 1. Android connects to the configured port and sends HELLO. Its codec mask advertises H.264 and/or
    HEVC only when a matching MediaCodec decoder is available. When `[net] token_required` is enabled
-   (default), HELLO must include the 16-byte pairing token (`23` bytes total) matching the PC's
-   per-user token at `%LOCALAPPDATA%\usb-display\token`; missing or mismatched tokens are rejected.
-   The PC also rejects a connection if the configured codec is not advertised. Until capture and the
-   configured NVENC encoder are ready, the PC closes early connections; Android's retry loop
-   reconnects once streaming is available.
+   (default, and always enforced when `bind_address != 127.0.0.1`), HELLO must include the 16-byte
+   pairing token (`23` bytes total) matching the PC's per-user token at
+   `%LOCALAPPDATA%\usb-display\token`. On handshake failure (missing/wrong token, unsupported codec
+   with no fallback, invalid HELLO, or unready display/capture/encoder), the PC sends a `REJECT`
+   (`0x07`) frame with a structured reason code and UTF-8 detail before closing the socket so
+   Android can display the exact failure immediately.
 2. PC replies CONFIG, including the listener port, then forces an IDR keyframe with parameter sets
    and sends cursor updates. A requested IDR uses the most recently captured desktop image even if
    the desktop has remained static.

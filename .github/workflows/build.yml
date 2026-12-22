@@ -34,7 +34,35 @@ jobs:
           gradle-version: 8.9
       - name: Build debug and release APKs
         working-directory: android
-        run: gradle assembleDebug assembleRelease --no-daemon
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE=""
+          cleanup() {
+            if [ -n "$KEYSTORE_FILE" ] && [ -f "$KEYSTORE_FILE" ]; then
+              rm -f "$KEYSTORE_FILE"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/usb-display-release.keystore"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            chmod 600 "$KEYSTORE_FILE"
+            export USB_DISPLAY_KEYSTORE="$KEYSTORE_FILE"
+            export USB_DISPLAY_KEYSTORE_PASSWORD="$KEYSTORE_PASSWORD"
+            export USB_DISPLAY_KEY_ALIAS="$KEY_ALIAS"
+            export USB_DISPLAY_KEY_PASSWORD="$KEY_PASSWORD"
+            echo "Release signing secrets detected; building signed release APK and debug APK."
+          else
+            echo "Release signing secrets not configured; falling back to unsigned release APK and app-debug.apk."
+          fi
+
+          gradle assembleDebug assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: usb-display-apk

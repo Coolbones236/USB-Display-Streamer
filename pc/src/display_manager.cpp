@@ -20,6 +20,7 @@ std::vector<MonitorInfo> list() {
         m.rect = {dm.dmPosition.x, dm.dmPosition.y,
                   dm.dmPosition.x + (LONG)dm.dmPelsWidth,
                   dm.dmPosition.y + (LONG)dm.dmPelsHeight};
+        m.refreshHz = dm.dmDisplayFrequency > 0 ? static_cast<int>(dm.dmDisplayFrequency) : 60;
       }
     }
     v.push_back(std::move(m));
@@ -43,21 +44,33 @@ bool find(const std::string& match, MonitorInfo& out) {
 }
 
 bool applyMode(const MonitorInfo& m, int width, int height, int hz) {
-  DEVMODEW dm{};
-  dm.dmSize = sizeof dm;
-  if (!EnumDisplaySettingsW(m.gdiName.c_str(), ENUM_CURRENT_SETTINGS, &dm)) return false;
-  if ((int)dm.dmPelsWidth == width && (int)dm.dmPelsHeight == height &&
-      (int)dm.dmDisplayFrequency == hz)
+  DEVMODEW current{};
+  current.dmSize = sizeof current;
+  if (!EnumDisplaySettingsW(m.gdiName.c_str(), ENUM_CURRENT_SETTINGS, &current)) return false;
+  if ((int)current.dmPelsWidth == width && (int)current.dmPelsHeight == height &&
+      (int)current.dmDisplayFrequency == hz)
     return true;  // already set
-  dm.dmPelsWidth = width;
-  dm.dmPelsHeight = height;
-  dm.dmDisplayFrequency = hz;
-  dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-  // Test first so we never leave the monitor in a broken state.
-  if (ChangeDisplaySettingsExW(m.gdiName.c_str(), &dm, nullptr, CDS_TEST, nullptr) != DISP_CHANGE_SUCCESSFUL)
-    return false;
-  return ChangeDisplaySettingsExW(m.gdiName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr) ==
-         DISP_CHANGE_SUCCESSFUL;
+
+  auto tryApply = [&](int targetHz) -> bool {
+    DEVMODEW dm = current;
+    dm.dmPelsWidth = static_cast<DWORD>(width);
+    dm.dmPelsHeight = static_cast<DWORD>(height);
+    dm.dmDisplayFrequency = static_cast<DWORD>(targetHz);
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    if (ChangeDisplaySettingsExW(m.gdiName.c_str(), &dm, nullptr, CDS_TEST, nullptr) !=
+        DISP_CHANGE_SUCCESSFUL) {
+      return false;
+    }
+    return ChangeDisplaySettingsExW(m.gdiName.c_str(), &dm, nullptr, CDS_UPDATEREGISTRY, nullptr) ==
+           DISP_CHANGE_SUCCESSFUL;
+  };
+
+  if (tryApply(hz)) return true;
+  // If the requested refresh rate isn't supported for this resolution, retry at the active Hz.
+  if (current.dmDisplayFrequency > 0 && static_cast<int>(current.dmDisplayFrequency) != hz) {
+    return tryApply(static_cast<int>(current.dmDisplayFrequency));
+  }
+  return false;
 }
 
 }  // namespace display

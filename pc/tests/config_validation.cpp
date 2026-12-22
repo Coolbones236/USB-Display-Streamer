@@ -14,13 +14,13 @@ int main() {
     std::ofstream file(path);
     file << "[video]\nwidth=1280\nheight=720\nfps=60\nbitrate_kbps=12000\ncodec=h264\nencoder=amf\n"
             "[display]\nmonitor_match=Virtual\napply_mode=false\ndisplay_hz=120\n"
-            "[net]\nport=30000\nbind_address=0.0.0.0\ntoken_required=false\n"
+            "[net]\nport=30000\nbind_address=0.0.0.0\ntoken_required=false\nauto_launch_viewer=false\n"
             "[input]\nenabled=true\n[audio]\nenabled=false\n";
   }
   if (!loadConfig(path.string(), config, error) || config.width != 1280 ||
       config.height != 720 || config.port != 30000 || config.applyMode ||
-      config.displayHz != 120 || config.tokenRequired || config.encoder != "amf" ||
-      config.bindAddress != "0.0.0.0" || config.audioEnabled) {
+      config.displayHz != 120 || config.tokenRequired || config.autoLaunchViewer ||
+      config.encoder != "amf" || config.bindAddress != "0.0.0.0" || config.audioEnabled) {
     std::filesystem::remove(path);
     return 1;
   }

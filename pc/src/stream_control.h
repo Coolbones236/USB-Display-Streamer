@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <vector>
 
 struct StreamConfig {
   std::string displayName = "Virtual Display Driver";
@@ -56,6 +58,9 @@ class HostControlState {
   void setHostNotice(const std::string& notice);
   std::string consumeHostNotice();
 
+  void appendLog(const std::string& line);
+  std::vector<std::string> drainLogs();
+
   void setConnected(bool connected) noexcept;
   bool isConnected() const noexcept;
 
@@ -85,6 +90,9 @@ class HostControlState {
 
   mutable std::mutex noticeMutex_;
   std::string hostNotice_;
+
+  mutable std::mutex logMutex_;
+  std::deque<std::string> pendingLogs_;
 
   mutable std::mutex telemetryMutex_;
   StreamTelemetry telemetry_;

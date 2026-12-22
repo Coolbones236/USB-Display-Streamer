@@ -42,7 +42,17 @@ class Server {
   void onScroll(ScrollHandler h) { scroll_ = std::move(h); }
   void onKey(KeyHandler h) { key_ = std::move(h); }
   // Called (from the net thread) when a client connects; return the CONFIG payload.
+  struct NotReadyInfo {
+    proto::RejectCode code = proto::ERR_DISPLAY_INIT;
+    std::string detail;
+  };
   std::function<std::vector<uint8_t>()> makeConfig;
+  std::function<NotReadyInfo()> getNotReadyInfo;
+  // Called if the client does not support the configured codec but does support the alternate one.
+  // Returns true if the host accepted the fallback request and will rebuild the encoder.
+  std::function<bool(bool wantHevc)> requestCodecFallback;
+  std::function<void(const std::string& peerIp)> onBadToken;
+  std::function<void(const std::string&)> onLog;
   std::function<void()> onClientReady;  // client connected -> force an IDR
   std::function<void()> onClientDisconnected;
   std::function<void()> onIdrRequest;   // client asked for a keyframe
@@ -58,8 +68,10 @@ class Server {
  private:
   void acceptLoop();
   void senderLoop(uintptr_t sock);
-  void readerLoop(uintptr_t sock);
+  std::string readerLoop(uintptr_t sock);
   void closeClient(uintptr_t sock);
+  void logLine(const std::string& message) const;
+  void sendRejectAndClose(uintptr_t sock, proto::RejectCode code, const std::string& detail);
   void enqueue(std::vector<uint8_t>&& frame, bool droppable);
   void enqueueCursor(std::vector<uint8_t>&& frame);
 

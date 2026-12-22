@@ -7,6 +7,7 @@ struct MonitorInfo {
   std::wstring gdiName;     // e.g. \\.\DISPLAY3 (matches DXGI_OUTPUT_DESC.DeviceName)
   std::wstring deviceString;  // driver-provided string, used for matching
   RECT rect{};              // position in virtual-screen coordinates
+  int refreshHz = 60;       // active refresh rate from ENUM_CURRENT_SETTINGS
   bool attached = false;
   bool primary = false;
 };

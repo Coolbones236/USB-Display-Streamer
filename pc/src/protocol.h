@@ -11,10 +11,29 @@ constexpr size_t kHeaderSize = 16;
 
 enum Type : uint8_t {
   HELLO = 0x01, CONFIG = 0x02, VIDEO = 0x03,
-  PING = 0x04, PONG = 0x05, REQ_IDR = 0x06,
+  PING = 0x04, PONG = 0x05, REQ_IDR = 0x06, REJECT = 0x07,
   TOUCH = 0x10, SCROLL = 0x11, KEY = 0x12, TOUCH_EXT = 0x14,
   CURSOR = 0x20, AUDIO = 0x21,
 };
+
+enum RejectCode : uint8_t {
+  ERR_BAD_TOKEN = 1,
+  ERR_CODEC_MISMATCH = 2,
+  ERR_PROTOCOL_VERSION = 3,
+  ERR_DISPLAY_INIT = 4,
+  ERR_SERVER_STOPPED = 5,
+};
+
+inline const char* rejectCodeName(RejectCode code) {
+  switch (code) {
+    case ERR_BAD_TOKEN: return "ERR_BAD_TOKEN";
+    case ERR_CODEC_MISMATCH: return "ERR_CODEC_MISMATCH";
+    case ERR_PROTOCOL_VERSION: return "ERR_PROTOCOL_VERSION";
+    case ERR_DISPLAY_INIT: return "ERR_DISPLAY_INIT";
+    case ERR_SERVER_STOPPED: return "ERR_SERVER_STOPPED";
+  }
+  return "ERR_UNKNOWN";
+}
 
 enum VideoFlags : uint8_t { FLAG_KEY = 1, FLAG_PARAMS = 2 };
 enum CursorFlags : uint8_t { CURSOR_SHAPE = 1 };

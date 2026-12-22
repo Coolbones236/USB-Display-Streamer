@@ -20,7 +20,23 @@ object Protocol {
     const val PING = 0x04
     const val PONG = 0x05
     const val REQ_IDR = 0x06
+    const val REJECT = 0x07
     const val TOUCH = 0x10
+
+    const val ERR_BAD_TOKEN = 1
+    const val ERR_CODEC_MISMATCH = 2
+    const val ERR_PROTOCOL_VERSION = 3
+    const val ERR_DISPLAY_INIT = 4
+    const val ERR_SERVER_STOPPED = 5
+
+    fun rejectCodeName(code: Int): String = when (code) {
+        ERR_BAD_TOKEN -> "ERR_BAD_TOKEN"
+        ERR_CODEC_MISMATCH -> "ERR_CODEC_MISMATCH"
+        ERR_PROTOCOL_VERSION -> "ERR_PROTOCOL_VERSION"
+        ERR_DISPLAY_INIT -> "ERR_DISPLAY_INIT"
+        ERR_SERVER_STOPPED -> "ERR_SERVER_STOPPED"
+        else -> "ERR_UNKNOWN($code)"
+    }
     const val SCROLL = 0x11
     const val KEY = 0x12
     const val TOUCH_EXT = 0x14
@@ -91,7 +107,7 @@ object Protocol {
     }
 
     fun parseHexToken(hex: String?): ByteArray? {
-        val cleaned = hex?.trim() ?: return null
+        val cleaned = hex?.replace("\r", "")?.replace("\n", "")?.trim() ?: return null
         if (cleaned.length != TOKEN_BYTES * 2) return null
         val out = ByteArray(TOKEN_BYTES)
         for (i in 0 until TOKEN_BYTES) {
@@ -101,6 +117,20 @@ object Protocol {
             out[i] = ((hi shl 4) or lo).toByte()
         }
         return out
+    }
+
+    fun maskToken(token: ByteArray?): String {
+        if (token == null || token.isEmpty()) return "<missing>"
+        val hexChars = "0123456789abcdef"
+        val prefixBytes = minOf(token.size, 2)
+        val sb = StringBuilder(prefixBytes * 2 + 16)
+        for (i in 0 until prefixBytes) {
+            val b = token[i].toInt() and 0xFF
+            sb.append(hexChars[(b ushr 4) and 0x0F])
+            sb.append(hexChars[b and 0x0F])
+        }
+        sb.append("... (${token.size}B/${token.size * 2}hex)")
+        return sb.toString()
     }
 
     fun helloPayload(
@@ -117,6 +147,30 @@ object Protocol {
             .put(codecMask.toByte())
         if (validToken != null) buf.put(validToken)
         return buf.array()
+    }
+}
+
+data class RejectInfo(
+    val code: Int,
+    val codeName: String,
+    val detail: String,
+) {
+    fun formatBanner(): String =
+        if (detail.isNotEmpty()) "$codeName: $detail" else codeName
+
+    companion object {
+        fun parse(p: ByteArray): RejectInfo {
+            if (p.isEmpty()) {
+                return RejectInfo(0, "ERR_UNKNOWN", "empty reject payload")
+            }
+            val code = p[0].toInt() and 0xFF
+            val detail = if (p.size > 1) {
+                String(p, 1, p.size - 1, Charsets.UTF_8).trim()
+            } else {
+                ""
+            }
+            return RejectInfo(code, Protocol.rejectCodeName(code), detail)
+        }
     }
 }
 

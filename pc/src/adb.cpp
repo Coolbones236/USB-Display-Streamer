@@ -9,7 +9,7 @@
 namespace adb {
 
 // Runs a command hidden, captures output, and bounds execution even when the child stalls.
-static bool run(const std::string& cmd, std::string& out) {
+static bool run(const std::string& cmd, std::string& out, int timeoutSeconds = 5) {
   SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
   HANDLE rd = nullptr, wr = nullptr;
   if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
@@ -28,7 +28,7 @@ static bool run(const std::string& cmd, std::string& out) {
   CloseHandle(wr);
   if (!ok) { CloseHandle(rd); return false; }
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSeconds);
   bool timedOut = false, pipeOpen = true;
   DWORD exitCode = STILL_ACTIVE;
   for (;;) {
@@ -84,6 +84,28 @@ static State parseState(const std::string& state) {
 static bool safeSerial(const std::string& serial) {
   return !serial.empty() && serial.find_first_not_of(
       "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-") == std::string::npos;
+}
+
+static bool safeShellToken(const std::string& value) {
+  return !value.empty() && value.find_first_not_of(
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-/") == std::string::npos;
+}
+
+static bool safeHexToken(const std::string& value) {
+  return value.size() == 32 && value.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+}
+
+static bool reverseListContains(const std::string& listOut, int port) {
+  const std::string needle = "tcp:" + std::to_string(port);
+  std::istringstream is(listOut);
+  std::string line;
+  while (std::getline(is, line)) {
+    const auto first = line.find(needle);
+    if (first != std::string::npos && line.find(needle, first + needle.size()) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool fileExists(const std::string& path) {
@@ -173,10 +195,87 @@ bool ensureReverse(int port, const std::string& serial) {
   if (port < 1 || port > 65535 || !safeSerial(serial)) return false;
   const std::string adbExe = resolveAdbExecutable();
   if (adbExe.empty()) return false;
-  std::string out, p = std::to_string(port);
-  if (!run(quoteArg(adbExe) + " -s " + quoteArg(serial) + " reverse tcp:" + p + " tcp:" + p, out))
+  const std::string prefix = quoteArg(adbExe) + " -s " + quoteArg(serial);
+  const std::string p = std::to_string(port);
+
+  std::string listOut;
+  if (run(prefix + " reverse --list", listOut) && reverseListContains(listOut, port)) {
+    return true;
+  }
+
+  std::string ignored;
+  run(prefix + " reverse --remove tcp:" + p, ignored);
+
+  std::string out;
+  if (!run(prefix + " reverse tcp:" + p + " tcp:" + p, out)) return false;
+  if (out.find("error") != std::string::npos) return false;
+
+  listOut.clear();
+  return run(prefix + " reverse --list", listOut) && reverseListContains(listOut, port);
+}
+
+bool removeReverse(int port, const std::string& serial) {
+  if (port < 1 || port > 65535 || !safeSerial(serial)) return false;
+  const std::string adbExe = resolveAdbExecutable();
+  if (adbExe.empty()) return false;
+  std::string out;
+  return run(quoteArg(adbExe) + " -s " + quoteArg(serial) +
+                 " reverse --remove tcp:" + std::to_string(port),
+             out);
+}
+
+bool isAppInstalled(const std::string& serial, const std::string& appId) {
+  if (!safeSerial(serial) || !safeShellToken(appId)) return false;
+  const std::string adbExe = resolveAdbExecutable();
+  if (adbExe.empty()) return false;
+  std::string out;
+  if (!run(quoteArg(adbExe) + " -s " + quoteArg(serial) + " shell pm path " + appId, out)) {
     return false;
-  return out.find("error") == std::string::npos;
+  }
+  return out.find("package:") != std::string::npos;
+}
+
+bool installApk(const std::string& serial, const std::string& apkPath, std::string& out) {
+  out.clear();
+  if (!safeSerial(serial) || apkPath.empty() || !fileExists(apkPath)) return false;
+  const std::string adbExe = resolveAdbExecutable();
+  if (adbExe.empty()) return false;
+  if (!run(quoteArg(adbExe) + " -s " + quoteArg(serial) + " install -r -d " + quoteArg(apkPath),
+           out, 30)) {
+    return false;
+  }
+  return out.find("Success") != std::string::npos;
+}
+
+bool launchViewer(const std::string& serial, int port, const std::string& host,
+                  const std::string& tokenHex, std::string& out, const std::string& appId,
+                  bool forceRestart) {
+  out.clear();
+  if (port < 1 || port > 65535 || !safeSerial(serial) || !safeShellToken(appId)) return false;
+  const std::string targetHost = host.empty() ? "127.0.0.1" : host;
+  if (!safeShellToken(targetHost)) return false;
+  if (!tokenHex.empty() && !safeHexToken(tokenHex)) return false;
+
+  const std::string adbExe = resolveAdbExecutable();
+  if (adbExe.empty()) return false;
+  const std::string prefix = quoteArg(adbExe) + " -s " + quoteArg(serial);
+
+  if (forceRestart) {
+    std::string stopOut;
+    run(prefix + " shell am force-stop " + appId, stopOut);
+  }
+
+  std::string cmd = prefix +
+                    " shell am start -S --activity-clear-top --activity-single-top -n " + appId +
+                    "/.MainActivity --ei port " + std::to_string(port) + " --es host " +
+                    targetHost;
+  if (!tokenHex.empty()) cmd += " --es token " + tokenHex;
+
+  if (!run(cmd, out, 10)) return false;
+  if (out.find("Error") != std::string::npos || out.find("Exception") != std::string::npos) {
+    return false;
+  }
+  return true;
 }
 
 }  // namespace adb

@@ -114,6 +114,9 @@ bool loadConfig(const std::string& path, Config& cfg, std::string& error) {
       } else if (key == "token_required") {
         if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
         parsed.tokenRequired = flag;
+      } else if (key == "auto_launch_viewer") {
+        if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+        parsed.autoLaunchViewer = flag;
       } else return fail(key, "unknown key in [net]");
     } else if (section == "input") {
       if (key != "enabled") return fail(key, "unknown key in [input]");

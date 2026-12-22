@@ -5,6 +5,8 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -35,13 +37,54 @@ static void printMonitors() {
   }
 }
 
+static std::filesystem::path executableDir() {
+  char path[MAX_PATH * 4]{};
+  const DWORD len = GetModuleFileNameA(nullptr, path, sizeof(path));
+  if (len == 0 || len >= sizeof(path)) return {};
+  return std::filesystem::path(std::string(path, len)).parent_path();
+}
+
+static std::string findLocalApk() {
+  const auto exeDir = executableDir();
+  if (exeDir.empty()) return {};
+  const std::filesystem::path candidates[] = {
+      exeDir / "app-release.apk",
+      exeDir / "app-debug.apk",
+      exeDir.parent_path().parent_path() / "android" / "app" / "build" / "outputs" / "apk" /
+          "debug" / "app-debug.apk",
+  };
+  std::error_code ec;
+  for (const auto& candidate : candidates) {
+    if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+      return candidate.string();
+    }
+  }
+  return {};
+}
+
 int main(int argc, char** argv) {
   std::string cfgPath = "config.ini";
+  bool explicitConfig = false;
   std::string requestedSerial;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--list")) { printMonitors(); return 0; }
-    if (!std::strcmp(argv[i], "--config") && i + 1 < argc) cfgPath = argv[++i];
+    if (!std::strcmp(argv[i], "--config") && i + 1 < argc) {
+      cfgPath = argv[++i];
+      explicitConfig = true;
+    }
     if (!std::strcmp(argv[i], "--serial") && i + 1 < argc) requestedSerial = argv[++i];
+  }
+  // Single-instance plug-and-play: if already running (even in tray), restore it and exit.
+  if (gui_win32::focusExistingWindow()) return 0;
+
+  if (!explicitConfig) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(cfgPath, ec) || ec) {
+      const auto besideExe = executableDir() / "config.ini";
+      if (std::filesystem::is_regular_file(besideExe, ec) && !ec) {
+        cfgPath = besideExe.string();
+      }
+    }
   }
   Config cfg;
   std::string configError;
@@ -76,8 +119,34 @@ int main(int argc, char** argv) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
   Stats stats;
+  HostControlState controlState;
+  controlState.setStreaming(true);
+  controlState.setActivePort(cfg.port);
+
+  std::mutex logPrintMu;
+  auto logEvent = [&](const std::string& msg) {
+    {
+      std::lock_guard<std::mutex> lk(logPrintMu);
+      std::printf("%s\n", msg.c_str());
+      std::fflush(stdout);
+    }
+    controlState.appendLog(msg);
+  };
+
+  std::mutex initStatusMu;
+  std::string initStatus = "initializing virtual display/capture/encoder";
+  auto setInitStatus = [&](const std::string& status) {
+    std::lock_guard<std::mutex> lk(initStatusMu);
+    initStatus = status;
+  };
+  auto getInitStatus = [&]() -> std::string {
+    std::lock_guard<std::mutex> lk(initStatusMu);
+    return initStatus;
+  };
+
   Server server(cfg.port, stats);
   server.setBindAddress(cfg.bindAddress);
+  server.onLog = logEvent;
 
   // Always load/create pairing token so enabling LAN mode later works immediately.
   auth::Token token{};
@@ -92,14 +161,13 @@ int main(int argc, char** argv) {
     }
     server.setAuthToken(token, true);
     if (forceAuthForLan && !cfg.tokenRequired) {
-      std::printf("[auth] forcing pairing token because bind_address is %s\n",
-                  cfg.bindAddress.c_str());
+      logEvent("[auth] forcing pairing token because bind_address is " + cfg.bindAddress);
     }
-    std::printf("[auth] pairing token loaded (%s)\n", tokenPath.c_str());
+    logEvent("[auth] pairing token loaded (" + tokenPath + ", token=" + auth::maskToken(token) + ")");
   } else {
     auth::loadOrCreateToken(tokenPath, token, tokenHex, tokenError);
     server.setAuthToken({}, false);
-    std::printf("[auth] WARNING: pairing token disabled (token_required = false)\n");
+    logEvent("[auth] WARNING: pairing token disabled (token_required = false)");
   }
 
   Encoder encoder;
@@ -109,8 +177,10 @@ int main(int argc, char** argv) {
   std::atomic<bool> streamReady{false};
   std::atomic<bool> streamingActiveFlag{true};
   std::atomic<bool> audioEnabledFlag{cfg.audioEnabled};
+  std::atomic<int> requestedCodecOverride{-1};  // -1 none, 0 h264, 1 hevc
+  std::atomic<bool> rePairRequested{false};
   InputInjector input;
-  if (cfg.inputEnabled && !input.init()) std::printf("[input] touch/pen injection unavailable\n");
+  if (cfg.inputEnabled && !input.init()) logEvent("[input] touch/pen injection unavailable");
 
   server.makeConfig = [&] {
     if (!streamReady.load()) return std::vector<uint8_t>{};
@@ -125,6 +195,22 @@ int main(int argc, char** argv) {
     std::memcpy(&p[11], &port, 2);
     return p;
   };
+  server.getNotReadyInfo = [&]() -> Server::NotReadyInfo {
+    if (!streamingActiveFlag.load()) {
+      return {proto::ERR_SERVER_STOPPED, "streaming is stopped on PC"};
+    }
+    return {proto::ERR_DISPLAY_INIT, getInitStatus()};
+  };
+  server.requestCodecFallback = [&](bool wantHevc) -> bool {
+    requestedCodecOverride.store(wantHevc ? 1 : 0, std::memory_order_release);
+    return true;
+  };
+  server.onBadToken = [&](const std::string& peerIp) {
+    // Auto-heal stale/missing tokens for USB-connected tablets (loopback via adb reverse).
+    if (peerIp == "127.0.0.1") {
+      rePairRequested.store(true, std::memory_order_release);
+    }
+  };
   server.onClientReady = [&] { encoder.requestKeyframe(); };
   server.onClientDisconnected = [&] { input.releaseAll(); };
   server.onIdrRequest = [&] { encoder.requestKeyframe(); };
@@ -134,10 +220,11 @@ int main(int argc, char** argv) {
   });
   server.onKey([&](uint8_t kind, uint16_t code, bool down) { if (cfg.inputEnabled) input.key(kind, code, down); });
   if (!server.start()) {
-    std::fprintf(stderr, "Cannot listen on %s:%d\n", cfg.bindAddress.c_str(), cfg.port);
+    std::fprintf(stderr, "Cannot listen on %s:%d (port may already be in use)\n",
+                 cfg.bindAddress.c_str(), cfg.port);
     return 1;
   }
-  std::printf("[net] listening on %s:%d\n", cfg.bindAddress.c_str(), cfg.port);
+  logEvent("[net] listening on " + cfg.bindAddress + ":" + std::to_string(cfg.port));
 
   AudioCapture audio;
   audio.start(
@@ -149,9 +236,6 @@ int main(int argc, char** argv) {
         server.sendAudio(sampleRate, channels, samples, sampleCount, nowUs());
       });
 
-  HostControlState controlState;
-  controlState.setStreaming(true);
-  controlState.setActivePort(cfg.port);
   std::atomic<int> guiResult{0};
   std::thread guiThread;
   try {
@@ -166,22 +250,105 @@ int main(int argc, char** argv) {
   }
 
   // `adb` can take seconds to answer, so it is supervised off the capture/encode thread.
+  // Handles plug-and-play reverse tunnel setup, optional first-time APK install, automatic
+  // viewer launch with the pairing token, and automatic token re-push on USB auth mismatch.
   std::thread adbThread([&] {
     adb::State lastAdb = adb::State::NoAdb;
     int lastPort = -1;
     std::string activeSerial;
+    std::string lastSerial;
+    bool autoLaunchedForSession = false;
+    bool triedApkInstall = false;
+    auto readySince = Clock::now();
+    auto lastAutoLaunch = Clock::now() - std::chrono::seconds(60);
+
     while (g_run) {
       const auto st = adb::deviceState(requestedSerial, activeSerial);
       const int port = activePort.load();
-      if (st != lastAdb) std::printf("[adb] %s\n", adb::describe(st));
-      // (Re)create the reverse tunnel whenever the device (re)appears, port changes, or disconnected.
-      if (st == adb::State::Ready &&
-          (lastAdb != adb::State::Ready || port != lastPort || !stats.connected)) {
-        if (!adb::ensureReverse(port, activeSerial)) std::printf("[adb] reverse failed\n");
-        else lastPort = port;
+      if (st != lastAdb) logEvent(std::string("[adb] ") + adb::describe(st));
+
+      if (st == adb::State::Ready) {
+        const bool newDevice = (activeSerial != lastSerial);
+        const bool portChanged = (port != lastPort);
+        if (newDevice || portChanged) {
+          lastSerial = activeSerial;
+          autoLaunchedForSession = false;
+          if (newDevice) triedApkInstall = false;
+          readySince = Clock::now();
+        }
+
+        // (Re)create the reverse tunnel whenever the device (re)appears, port changes, or disconnected.
+        if (lastAdb != adb::State::Ready || portChanged || !stats.connected) {
+          if (!adb::ensureReverse(port, activeSerial)) {
+            logEvent("[adb] reverse failed");
+          } else if (portChanged || lastAdb != adb::State::Ready) {
+            lastPort = port;
+            logEvent("[adb] reverse tunnel active (tcp:" + std::to_string(port) + ")");
+          }
+        }
+
+        if (stats.connected) {
+          autoLaunchedForSession = true;
+          rePairRequested.store(false, std::memory_order_release);
+        } else if (cfg.autoLaunchViewer && streamingActiveFlag.load() && streamReady.load()) {
+          const auto now = Clock::now();
+          const bool badTokenHeal =
+              rePairRequested.exchange(false, std::memory_order_acq_rel) &&
+              (now - lastAutoLaunch >= std::chrono::seconds(10));
+          const bool initialAutoLaunch =
+              !autoLaunchedForSession && (now - readySince >= std::chrono::milliseconds(1500));
+
+          if (badTokenHeal || initialAutoLaunch) {
+            bool installed = adb::isAppInstalled(activeSerial);
+            if (!installed && !triedApkInstall) {
+              triedApkInstall = true;
+              const std::string apk = findLocalApk();
+              if (!apk.empty()) {
+                logEvent("[adb] viewer app not found on tablet; installing " + apk);
+                std::string installOut;
+                if (adb::installApk(activeSerial, apk, installOut)) {
+                  logEvent("[adb] viewer APK installed successfully");
+                  installed = true;
+                } else {
+                  logEvent("[adb] could not install viewer APK automatically");
+                }
+              } else {
+                logEvent("[adb] USB Display viewer app is not installed on tablet");
+              }
+            }
+            if (installed) {
+              if (badTokenHeal) {
+                logEvent("[adb] pairing token mismatch over USB; pushing fresh token to tablet...");
+              } else {
+                logEvent("[adb] auto-launching USB Display viewer on tablet (port " +
+                         std::to_string(port) + ")...");
+              }
+              std::string launchOut;
+              if (adb::launchViewer(activeSerial, port, "127.0.0.1", tokenHex, launchOut)) {
+                logEvent("[adb] tablet viewer launched and paired");
+              } else {
+                logEvent("[adb] could not launch viewer on tablet");
+              }
+            }
+            autoLaunchedForSession = true;
+            lastAutoLaunch = Clock::now();
+          }
+        }
+      } else {
+        if (!lastSerial.empty()) {
+          lastSerial.clear();
+          lastPort = -1;
+          autoLaunchedForSession = false;
+          triedApkInstall = false;
+        }
       }
+
       lastAdb = st;
-      for (int i = 0; i < 40 && g_run; ++i) Sleep(50);  // poll every ~2 s
+      for (int i = 0; i < 20 && g_run; ++i) Sleep(50);  // poll every ~1 s for snappy plug-and-play
+    }
+
+    if (!lastSerial.empty() && lastPort > 0) {
+      adb::removeReverse(lastPort, lastSerial);
     }
   });
 
@@ -189,6 +356,7 @@ int main(int argc, char** argv) {
   bool capReady = false, encReady = false;
   bool streamingActive = true;
   bool hasPendingFrame = false;
+  int effectiveFps = cfg.fps;
   MonitorInfo mon;
   auto lastStatus = Clock::now();
   auto nextEncodeTime = Clock::now();
@@ -199,7 +367,8 @@ int main(int argc, char** argv) {
     });
     stats.encodeMs = (nowUs() - timestamp) / 1000.0;
     if (!ok) {
-      std::printf("[encoder] error, restarting encoder\n");
+      logEvent("[encoder] error, restarting encoder");
+      setInitStatus("encoder error; restarting encoder");
       encReady = false;
       streamReady = false;
     }
@@ -235,11 +404,12 @@ int main(int argc, char** argv) {
           cfg.bindAddress = applied.bindAddress;
           activePort = cfg.port;
           controlState.setActivePort(cfg.port);
-          std::printf("[net] rebound listener to %s:%d\n", cfg.bindAddress.c_str(), cfg.port);
+          logEvent("[net] rebound listener to " + cfg.bindAddress + ":" + std::to_string(cfg.port));
         } else {
           netOk = false;
-          std::fprintf(stderr, "[net] failed to listen on %s:%d; keeping %s:%d\n",
-                       applied.bindAddress.c_str(), applied.port, oldBind.c_str(), oldPort);
+          logEvent("[net] failed to listen on " + applied.bindAddress + ":" +
+                   std::to_string(applied.port) + "; keeping " + oldBind + ":" +
+                   std::to_string(oldPort));
           server.setPort(oldPort);
           server.setBindAddress(oldBind);
           server.setAuthToken(token, cfg.tokenRequired || oldBind != "127.0.0.1");
@@ -247,6 +417,9 @@ int main(int argc, char** argv) {
           controlState.setHostNotice("Could not bind " + applied.bindAddress + ":" +
                                      std::to_string(applied.port) + "; kept " + oldBind + ":" +
                                      std::to_string(oldPort) + ".");
+        }
+        if (!captureChanged && !encoderChanged && capReady && encReady && streamingActive) {
+          streamReady = true;
         }
       }
 
@@ -303,6 +476,20 @@ int main(int argc, char** argv) {
         break;
     }
 
+    const int codecOverride = requestedCodecOverride.exchange(-1, std::memory_order_acq_rel);
+    if (codecOverride == 0 || codecOverride == 1) {
+      const bool nextHevc = (codecOverride == 1);
+      if (cfg.hevc != nextHevc) {
+        cfg.hevc = nextHevc;
+        streamHevc = nextHevc;
+        streamReady = false;
+        encReady = false;
+        setInitStatus(std::string("switching encoder codec to ") + (nextHevc ? "hevc" : "h264"));
+        logEvent(std::string("[encoder] switching codec to ") + (nextHevc ? "hevc" : "h264") +
+                 " to match tablet decoder capabilities");
+      }
+    }
+
     if (!streamingActive) {
       Sleep(50);
       continue;
@@ -311,35 +498,74 @@ int main(int argc, char** argv) {
     // --- Make sure the virtual monitor, capture and encoder exist ---
     if (!capReady) {
       if (!display::find(cfg.monitorMatch, mon)) {
-        std::printf("[display] no attached monitor matching \"%s\" (run --list)\n", cfg.monitorMatch.c_str());
+        const std::string msg = "no attached monitor matching \"" + cfg.monitorMatch + "\" (run --list)";
+        setInitStatus(msg);
+        logEvent("[display] " + msg);
         Sleep(1000);
         continue;
       }
       const int targetHz = std::max(cfg.displayHz, cfg.fps);
-      if (cfg.applyMode && !display::applyMode(mon, cfg.width, cfg.height, targetHz))
-        std::printf("[display] could not set %dx%d@%d; using current mode\n",
-                    cfg.width, cfg.height, targetHz);
-      display::find(cfg.monitorMatch, mon);  // refresh rect after a mode change
+      bool modeApplied = true;
+      if (cfg.applyMode && !display::applyMode(mon, cfg.width, cfg.height, targetHz)) {
+        modeApplied = false;
+      }
+      display::find(cfg.monitorMatch, mon);  // refresh rect & active refreshHz after mode attempt
+      const int activeW = std::max(2, static_cast<int>(mon.rect.right - mon.rect.left));
+      const int activeH = std::max(2, static_cast<int>(mon.rect.bottom - mon.rect.top));
+      const int activeHz = mon.refreshHz > 0 ? mon.refreshHz : cfg.fps;
+      effectiveFps = std::clamp(cfg.fps, 1, std::max(1, activeHz));
+      if (!modeApplied) {
+        logEvent("[display] could not set " + std::to_string(cfg.width) + "x" +
+                 std::to_string(cfg.height) + "@" + std::to_string(targetHz) +
+                 "; adopting active mode " + std::to_string(activeW) + "x" +
+                 std::to_string(activeH) + "@" + std::to_string(activeHz) + "Hz (streaming at " +
+                 std::to_string(effectiveFps) + " fps)");
+      } else {
+        logEvent("[display] active mode " + std::to_string(activeW) + "x" +
+                 std::to_string(activeH) + "@" + std::to_string(activeHz) + "Hz");
+      }
       input.setTarget(mon.rect);
       capReady = cap.init(mon.gdiName);
       encReady = false;
       hasPendingFrame = false;
-      if (!capReady) { std::printf("[capture] init failed, retrying\n"); Sleep(1000); continue; }
+      if (!capReady) {
+        setInitStatus("DXGI Desktop Duplication capture init failed");
+        logEvent("[capture] init failed, retrying");
+        Sleep(1000);
+        continue;
+      }
     }
     if (!encReady) {
-      // Encode at the captured size so the tablet gets a 1:1 picture.
+      // Encode at the captured size (rounded down to even pixels for NV12 if ever odd) so the
+      // tablet gets a 1:1 picture matching the active desktop mode.
+      const int encWidth = std::max(2, cap.width() & ~1);
+      const int encHeight = std::max(2, cap.height() & ~1);
+      if (encWidth != cap.width() || encHeight != cap.height()) {
+        logEvent("[encoder] clamping odd capture dimensions " + std::to_string(cap.width()) + "x" +
+                 std::to_string(cap.height()) + " to even NV12 size " + std::to_string(encWidth) +
+                 "x" + std::to_string(encHeight));
+      }
       // The tablet only learns the size from CONFIG, so make it reconnect if it changed.
-      if (server.hasClient() && (streamWidth != cap.width() || streamHeight != cap.height()))
+      if (server.hasClient() && (streamWidth != encWidth || streamHeight != encHeight))
         server.dropClient();
-      streamWidth = cap.width();
-      streamHeight = cap.height();
-      streamFps = cfg.fps;
+      streamWidth = encWidth;
+      streamHeight = encHeight;
+      streamFps = effectiveFps;
       streamBitrate = cfg.bitrateKbps;
       streamHevc = cfg.hevc;
-      encReady = encoder.init(cap.device(), cap.context(), streamWidth.load(), streamHeight.load(),
-                              cfg.fps, cfg.bitrateKbps, cfg.hevc, cfg.encoder);
-      if (!encReady) { std::printf("[encoder] init failed, retrying\n"); Sleep(2000); continue; }
+      encReady = encoder.init(cap.device(), cap.context(), encWidth, encHeight,
+                              effectiveFps, cfg.bitrateKbps, cfg.hevc, cfg.encoder);
+      if (!encReady) {
+        setInitStatus(std::string("failed to initialize ") + (cfg.hevc ? "HEVC" : "H.264") +
+                      " video encoder (backend=" + cfg.encoder + ")");
+        logEvent("[encoder] init failed, retrying");
+        Sleep(2000);
+        continue;
+      }
       controlState.setActiveEncoder(encoder.activeBackend());
+      setInitStatus("ready");
+      logEvent("[encoder] ready: " + encoder.activeBackend() + " " + std::to_string(encWidth) +
+               "x" + std::to_string(encHeight) + "@" + std::to_string(effectiveFps) + "fps");
       streamReady = true;
     }
 
@@ -350,20 +576,21 @@ int main(int argc, char** argv) {
       server.sendCursor(mon.rect.left, mon.rect.top, mon.rect.right - mon.rect.left,
                         mon.rect.bottom - mon.rect.top);
 
-      const auto frameInterval = std::chrono::microseconds(1'000'000 / std::max(1, cfg.fps));
+      const auto frameInterval = std::chrono::microseconds(1'000'000 / std::max(1, effectiveFps));
       UINT waitMs = 16;
       if (hasPendingFrame) {
         const auto remainingUs = std::chrono::duration_cast<std::chrono::microseconds>(
             nextEncodeTime - Clock::now()).count();
         waitMs = remainingUs > 1000 ? static_cast<UINT>(std::min<int64_t>(remainingUs / 1000, 16)) : 0;
       } else {
-        waitMs = static_cast<UINT>(std::clamp(1000 / std::max(1, cfg.fps), 4, 16));
+        waitMs = static_cast<UINT>(std::clamp(1000 / std::max(1, effectiveFps), 4, 16));
       }
 
       ID3D11Texture2D* tex = nullptr;
       int r = cap.acquire(waitMs, &tex);
       if (r < 0) {  // ACCESS_LOST: resolution change, secure desktop, GPU reset
-        std::printf("[capture] lost, re-initializing\n");
+        setInitStatus("DXGI capture lost; re-initializing");
+        logEvent("[capture] lost, re-initializing");
         streamReady = false;
         capReady = false;
         hasPendingFrame = false;
@@ -405,10 +632,14 @@ int main(int argc, char** argv) {
       const uint64_t dropped = stats.framesDropped.load();
       controlState.setConnected(stats.connected);
       controlState.updateTelemetry(fps, bitrateKbps, rttMs, dropped);
-      std::printf("[stat] %s | %dx%d | %.0f fps | %.1f Mbps | enc %.1f ms | rtt %.1f ms | dropped %llu\n",
-                  stats.connected ? "CONNECTED" : "waiting", streamWidth.load(), streamHeight.load(),
-                  fps, bitrateKbps / 1000.0, stats.encodeMs.load(),
-                  rttMs, (unsigned long long)dropped);
+      {
+        std::lock_guard<std::mutex> lk(logPrintMu);
+        std::printf("[stat] %s | %dx%d | %.0f fps | %.1f Mbps | enc %.1f ms | rtt %.1f ms | dropped %llu\n",
+                    stats.connected ? "CONNECTED" : "waiting", streamWidth.load(), streamHeight.load(),
+                    fps, bitrateKbps / 1000.0, stats.encodeMs.load(),
+                    rttMs, (unsigned long long)dropped);
+        std::fflush(stdout);
+      }
       lastSent = sent;
       lastBytes = bytes;
     }

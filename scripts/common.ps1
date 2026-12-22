@@ -220,6 +220,84 @@ function Get-OrCreatePairingToken {
   return $hex
 }
 
+function Stop-StaleStreamerProcesses {
+  param(
+    [Parameter(Mandatory)][int]$Port
+  )
+
+  $killedPids = New-Object 'System.Collections.Generic.HashSet[int]'
+
+  # 1. Terminate any lingering usb-display.exe instances (including minimized/tray zombies).
+  foreach ($proc in @(Get-Process -Name "usb-display" -ErrorAction SilentlyContinue)) {
+    Write-Host "Stopping stale usb-display.exe (PID $($proc.Id))..."
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    [void]$killedPids.Add($proc.Id)
+  }
+
+  # 2. Check if any process is still listening on the configured TCP port.
+  $listeners = @()
+  try {
+    $listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+  } catch {
+    $listeners = @()
+  }
+
+  foreach ($conn in $listeners) {
+    $ownerPid = [int]$conn.OwningProcess
+    if ($ownerPid -le 0 -or $killedPids.Contains($ownerPid)) { continue }
+    $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+    if ($ownerProc -and $ownerProc.ProcessName -ieq "usb-display") {
+      Write-Host "Stopping stale usb-display.exe holding port $Port (PID $ownerPid)..."
+      Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
+      [void]$killedPids.Add($ownerPid)
+    } else {
+      $procLabel = if ($ownerProc) { "$($ownerProc.ProcessName) (PID $ownerPid)" } else { "PID $ownerPid" }
+      throw "TCP port $Port is already in use by $procLabel. Close that process or choose another port."
+    }
+  }
+
+  if ($killedPids.Count -gt 0) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(2)
+    while ([DateTime]::UtcNow -lt $deadline) {
+      $remaining = @(Get-Process -Name "usb-display" -ErrorAction SilentlyContinue)
+      if ($remaining.Count -eq 0) { break }
+      Start-Sleep -Milliseconds 100
+    }
+  }
+}
+
+function Set-AdbReverseTunnel {
+  param(
+    [Parameter(Mandatory)][string]$AdbPath,
+    [Parameter(Mandatory)][string]$Serial,
+    [Parameter(Mandatory)][int]$Port
+  )
+
+  $prevErrorAction = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    & $AdbPath -s $Serial reverse --remove-all 2>&1 | Out-Null
+  } finally {
+    $ErrorActionPreference = $prevErrorAction
+  }
+
+  & $AdbPath -s $Serial reverse "tcp:$Port" "tcp:$Port"
+  if ($LASTEXITCODE -ne 0) {
+    throw "Could not establish the ADB reverse tunnel on port $Port."
+  }
+
+  $reverseList = & $AdbPath -s $Serial reverse --list
+  if ($LASTEXITCODE -ne 0) {
+    throw "Could not verify active ADB reverse tunnels via 'adb reverse --list'."
+  }
+  $pattern = "tcp:$Port\s+tcp:$Port"
+  $verified = @($reverseList | Where-Object { $_ -match $pattern })
+  if ($verified.Count -eq 0) {
+    throw "ADB reverse tunnel tcp:$Port -> tcp:$Port was not found in 'adb reverse --list'."
+  }
+  Write-Host "Verified ADB reverse tunnel: $($verified[0].Trim())"
+}
+
 function Start-UsbDisplayApp {
   param(
     [Parameter(Mandatory)][string]$AdbPath,
@@ -233,21 +311,22 @@ function Start-UsbDisplayApp {
   if (-not $AppId) { $AppId = Get-UsbDisplayAppId }
   $targetHost = if ($HostAddress -and $HostAddress.Trim()) { $HostAddress.Trim() } else { "127.0.0.1" }
 
-  # Force-stop any running instance (-S) and pass clear-top/single-top so Android
-  # always delivers the fresh port, host, and pairing token extras instead of
-  # bringing an older launcher task to the front and dropping extras.
-  $startArgs = @(
-    "-s", $Serial, "shell", "am", "start",
-    "-S", "--activity-clear-top", "--activity-single-top",
-    "-n", "$AppId/.MainActivity",
-    "--ei", "port", "$Port",
-    "--es", "host", $targetHost
-  )
-  if ($PairingToken) { $startArgs += @("--es", "token", $PairingToken) }
-
+  # Explicitly force-stop the app first so stale TCP sockets never linger, then start
+  # with -S + clear-top/single-top so Android always delivers the fresh port, host, and token.
   $prevErrorAction = $ErrorActionPreference
   $ErrorActionPreference = "Continue"
   try {
+    & $AdbPath -s $Serial shell am force-stop $AppId 2>&1 | Out-Null
+
+    $startArgs = @(
+      "-s", $Serial, "shell", "am", "start",
+      "-S", "--activity-clear-top", "--activity-single-top",
+      "-n", "$AppId/.MainActivity",
+      "--ei", "port", "$Port",
+      "--es", "host", $targetHost
+    )
+    if ($PairingToken) { $startArgs += @("--es", "token", $PairingToken) }
+
     $amOutput = & $AdbPath @startArgs 2>&1
     $exitCode = $LASTEXITCODE
   } finally {

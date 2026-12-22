@@ -1,5 +1,6 @@
 package com.obinyxlabs.usbdisplay
 
+import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
@@ -31,11 +32,17 @@ class Connection(
         fun onDisconnected()
     }
 
+    companion object {
+        private const val TAG = "UsbDisplay"
+    }
+
     @Volatile private var running = false
     @Volatile private var out: BufferedOutputStream? = null
     @Volatile private var socket: Socket? = null
     @Volatile private var hasConnectedOnce = false
     @Volatile private var consecutiveRejections = 0
+    @Volatile private var lastRejectBanner: String? = null
+    @Volatile private var loggedConnectRefused = false
     private var thread: Thread? = null
     // Writes are funneled through one thread so the UI thread never blocks on the socket.
     @Volatile private var writer = Executors.newSingleThreadExecutor()
@@ -49,6 +56,9 @@ class Connection(
         port = newPort
         token = newToken?.copyOf()
         consecutiveRejections = 0
+        lastRejectBanner = null
+        loggedConnectRefused = false
+        Log.i(TAG, "Updated target endpoint: $host:$port token=${Protocol.maskToken(token)}")
     }
 
     fun start(screenW: Int, screenH: Int, hz: Int) {
@@ -84,31 +94,57 @@ class Connection(
             val activeToken = token
             var receivedConfig = false
             var tcpConnected = false
+            var receivedReject = false
             try {
                 listener.onState(waitingMessage())
                 socket = s
                 s.connect(InetSocketAddress(activeHost, activePort), 1500)
                 tcpConnected = true
+                loggedConnectRefused = false
                 s.tcpNoDelay = true
                 val inp = BufferedInputStream(s.getInputStream(), 256 * 1024)
                 val o = BufferedOutputStream(s.getOutputStream())
                 out = o
+                val codecMask = Protocol.supportedCodecMask()
+                Log.i(
+                    TAG,
+                    "TCP connected to $activeHost:$activePort; sending HELLO " +
+                        "(${screenW}x${screenH}@${hz}Hz mask=0x${codecMask.toString(16)} " +
+                        "token=${Protocol.maskToken(activeToken)})"
+                )
                 Protocol.writeFrame(
                     o, Protocol.HELLO, 0, nowUs(),
-                    Protocol.helloPayload(screenW, screenH, hz, Protocol.supportedCodecMask(), activeToken)
+                    Protocol.helloPayload(screenW, screenH, hz, codecMask, activeToken)
                 )
                 lastIdrRequestUs.set(0)
-                receivedConfig = readLoop(inp, o, activePort)
+                val outcome = readLoop(inp, o, activePort)
+                receivedConfig = outcome.gotConfig
+                receivedReject = outcome.gotReject
                 if (receivedConfig) {
                     consecutiveRejections = 0
+                    lastRejectBanner = null
                 }
             } catch (e: IOException) {
-                // connection refused (PC not running / tunnel missing), reset, EOF...
+                if (tcpConnected) {
+                    Log.w(TAG, "Connection error on $activeHost:$activePort: ${e.message}", e)
+                } else if (!loggedConnectRefused) {
+                    loggedConnectRefused = true
+                    Log.w(TAG, "Waiting for PC at $activeHost:$activePort (${e.message})")
+                }
             } finally {
                 if (tcpConnected && !receivedConfig) {
                     consecutiveRejections++
+                    if (!receivedReject) {
+                        lastRejectBanner = null
+                        Log.w(
+                            TAG,
+                            "PC closed connection before CONFIG (host=$activeHost:$activePort " +
+                                "token=${Protocol.maskToken(activeToken)} attempt=$consecutiveRejections)"
+                        )
+                    }
                 } else if (!tcpConnected) {
                     consecutiveRejections = 0
+                    lastRejectBanner = null
                 }
                 if (socket === s) {
                     out = null
@@ -123,34 +159,52 @@ class Connection(
         }
     }
 
-    private fun waitingMessage(): String = when {
-        consecutiveRejections >= 3 ->
-            if (token == null) {
-                "Waiting for PC... (missing pairing token: relaunch via script or enter in Host settings)"
-            } else {
-                "Waiting for PC... (PC closed connection: check PC console for token/codec/display status)"
-            }
-        hasConnectedOnce -> "Reconnecting to $host:$port..."
-        host != "127.0.0.1" -> "Waiting for PC ($host:$port)..."
-        else -> "Waiting for PC..."
+    private fun waitingMessage(): String {
+        val reject = lastRejectBanner
+        return when {
+            reject != null -> "Rejected: $reject"
+            consecutiveRejections >= 1 && token == null ->
+                "ERR_BAD_TOKEN: no pairing token on tablet — relaunch via script or enter in Host settings"
+            consecutiveRejections >= 2 ->
+                "PC closed connection before CONFIG (check PC console/Activity Log)"
+            hasConnectedOnce -> "Reconnecting to $host:$port..."
+            host != "127.0.0.1" -> "Waiting for PC ($host:$port)..."
+            else -> "Waiting for PC..."
+        }
     }
 
-    private fun readLoop(inp: BufferedInputStream, o: BufferedOutputStream, activePort: Int): Boolean {
+    private data class ReadOutcome(val gotConfig: Boolean, val gotReject: Boolean)
+
+    private fun readLoop(inp: BufferedInputStream, o: BufferedOutputStream, activePort: Int): ReadOutcome {
         val scratch = ByteArray(Protocol.HEADER_SIZE)
         var buf = ByteArray(256 * 1024)
         var lastPing = 0L
         var gotConfig = false
         while (running) {
-            val h = Protocol.readHeader(inp, scratch) ?: return gotConfig
+            val h = Protocol.readHeader(inp, scratch) ?: return ReadOutcome(gotConfig, false)
             if (h.length > buf.size) buf = ByteArray(h.length)
-            if (!Protocol.readFully(inp, buf, h.length)) return gotConfig
+            if (!Protocol.readFully(inp, buf, h.length)) return ReadOutcome(gotConfig, false)
             when (h.type) {
+                Protocol.REJECT -> {
+                    val reject = RejectInfo.parse(buf.copyOf(h.length))
+                    val banner = reject.formatBanner()
+                    lastRejectBanner = banner
+                    Log.e(TAG, "Server rejected handshake: $banner")
+                    listener.onState("Rejected: $banner")
+                    return ReadOutcome(gotConfig, true)
+                }
                 Protocol.CONFIG -> try {
                     val config = StreamConfig.parse(buf.copyOf(h.length))
                     if (config.port != activePort) throw IOException("CONFIG port does not match connection")
                     gotConfig = true
                     hasConnectedOnce = true
                     consecutiveRejections = 0
+                    lastRejectBanner = null
+                    Log.i(
+                        TAG,
+                        "Connected: CONFIG ${config.width}x${config.height}@${config.fps}fps " +
+                            "${if (config.hevc) "HEVC" else "H.264"} ${config.bitrateKbps}kbps"
+                    )
                     listener.onState("Connected")
                     listener.onConfig(config)
                 } catch (e: IllegalArgumentException) {
@@ -182,7 +236,7 @@ class Connection(
                 synchronized(o) { Protocol.writeFrame(o, Protocol.PING, 0, t, p) }
             }
         }
-        return gotConfig
+        return ReadOutcome(gotConfig, false)
     }
 
     /** Asks the PC for a fresh keyframe (after decoder reset or dropped input). */

@@ -11,6 +11,7 @@ struct Config {
   int port = 27183;
   std::string bindAddress = "127.0.0.1";
   bool tokenRequired = true;
+  bool autoLaunchViewer = true;
   bool inputEnabled = true;
   bool audioEnabled = true;
 };

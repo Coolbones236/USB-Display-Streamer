@@ -32,21 +32,31 @@ if ($Port -lt 1 -or $Port -gt 65535) { throw "Port must be in range 1..65535." }
 $tokenRequired = Test-PairingTokenRequired -ConfigPath $Config
 $pairingToken = if ($tokenRequired) { Get-OrCreatePairingToken } else { "" }
 
-$adbPath = Resolve-AdbPath
-$device = Get-AdbDevice -AdbPath $adbPath -Serial $Serial
-Write-Host "ADB connected: $($device.Serial)"
+$adbPath = ""
+$device = $null
+try {
+  $adbPath = Resolve-AdbPath
+  $device = Get-AdbDevice -AdbPath $adbPath -Serial $Serial
+  Write-Host "ADB connected: $($device.Serial)"
+} catch {
+  if ($Serial) { throw }
+  Write-Warning "$($_.Exception.Message)"
+  Write-Host "Opening USB Display anyway - plug in your tablet anytime and it will auto-connect."
+}
 
 Write-Host "Checking for an attached virtual monitor matching '$monitorMatch'..."
 $monitorOutput = & $streamerPath --list
-if ($LASTEXITCODE -ne 0) { throw "usb-display.exe --list failed with exit code $LASTEXITCODE." }
-$matchingMonitor = @($monitorOutput | Where-Object {
-  $_ -match [regex]::Escape($monitorMatch) -and $_ -match '\battached\b'
-})
-if ($matchingMonitor.Count -eq 0) {
-  $monitorOutput | ForEach-Object { Write-Host $_ }
-  throw "No attached monitor matches '$monitorMatch'. Install/configure the Virtual Display Driver and enable the display in Virtual Driver Control, then check config.ini monitor_match."
+if ($LASTEXITCODE -eq 0) {
+  $matchingMonitor = @($monitorOutput | Where-Object {
+    $_ -match [regex]::Escape($monitorMatch) -and $_ -match '\battached\b'
+  })
+  if ($matchingMonitor.Count -eq 0) {
+    $monitorOutput | ForEach-Object { Write-Host $_ }
+    Write-Warning "No attached monitor matches '$monitorMatch' yet. Pick a display in the control window or enable your Virtual Display Driver."
+  } else {
+    Write-Host "Found virtual monitor: $($matchingMonitor[0].Trim())"
+  }
 }
-Write-Host "Found virtual monitor: $($matchingMonitor[0].Trim())"
 
 $apk = ""
 if (-not $SkipApkInstall) {
@@ -80,33 +90,40 @@ $appId = Get-UsbDisplayAppId
 $reverseEstablished = $false
 $streamerExitCode = 0
 try {
-  & (Join-Path $PSScriptRoot "adb_check.ps1") -Port $Port -Serial $device.Serial -AdbPath $adbPath
-  $reverseEstablished = $true
+  Stop-StaleStreamerProcesses -Port $Port
+  if ($device) {
+    & (Join-Path $PSScriptRoot "adb_check.ps1") -Port $Port -Serial $device.Serial -AdbPath $adbPath
+    $reverseEstablished = $true
 
-  if ($apk) {
-    Write-Host "Installing Android app from $apk..."
-    & $adbPath -s $device.Serial install -r -d $apk
-    if ($LASTEXITCODE -ne 0) { throw "ADB could not install the APK (exit code $LASTEXITCODE)." }
-  }
+    if ($apk) {
+      Write-Host "Installing Android app from $apk..."
+      & $adbPath -s $device.Serial install -r -d $apk
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not install APK automatically (exit code $LASTEXITCODE). If switching between debug and release builds, run 'adb uninstall $appId' once."
+      }
+    }
 
-  $appPath = & $adbPath -s $device.Serial shell pm path $appId
-  if ($LASTEXITCODE -eq 0 -and $appPath) {
-    Start-UsbDisplayApp -AdbPath $adbPath -Serial $device.Serial -Port $Port -PairingToken $pairingToken -HostAddress $HostAddress -AppId $appId
-  } else {
-    Write-Warning "USB Display app ($appId) is not installed; place app-debug.apk next to launch.bat or install it on the tablet."
+    $appPath = & $adbPath -s $device.Serial shell pm path $appId
+    if ($LASTEXITCODE -eq 0 -and $appPath) {
+      Start-UsbDisplayApp -AdbPath $adbPath -Serial $device.Serial -Port $Port -PairingToken $pairingToken -HostAddress $HostAddress -AppId $appId
+    } else {
+      Write-Warning "USB Display app ($appId) is not installed; place app-debug.apk next to launch.bat or install it on the tablet."
+    }
   }
 
   Write-Host "Starting streamer with config: $streamerConfig"
   Push-Location $releaseRoot
   try {
-    & $streamerPath --config $streamerConfig --serial $device.Serial
+    $streamerArgs = @("--config", $streamerConfig)
+    if ($device) { $streamerArgs += @("--serial", $device.Serial) }
+    & $streamerPath @streamerArgs
     $streamerExitCode = $LASTEXITCODE
   } finally {
     Pop-Location
   }
 } finally {
   try {
-    if ($reverseEstablished) {
+    if ($reverseEstablished -and $device) {
       Invoke-AdbSessionCleanup -AdbPath $adbPath -Serial $device.Serial -Port $Port
     }
   } finally {

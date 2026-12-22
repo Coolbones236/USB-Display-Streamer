@@ -38,30 +38,45 @@ if (-not $ViewerOnly -and $port -ne $configuredPort) {
   $streamerConfig = $temporaryConfig
 }
 
-$adbPath = Resolve-AdbPath
-$device = Get-AdbDevice -AdbPath $adbPath -Serial $Serial
-Write-Host "ADB connected: $($device.Serial)"
+$adbPath = ""
+$device = $null
+try {
+  $adbPath = Resolve-AdbPath
+  $device = Get-AdbDevice -AdbPath $adbPath -Serial $Serial
+  Write-Host "ADB connected: $($device.Serial)"
+} catch {
+  if ($ViewerOnly -or $Serial) { throw }
+  Write-Warning "$($_.Exception.Message)"
+  Write-Host "Opening USB Display anyway - plug in your tablet anytime and it will auto-connect."
+}
 
 $appId = Get-UsbDisplayAppId
 $reverseEstablished = $false
 $streamerExitCode = 0
 try {
-  & $adbPath -s $device.Serial reverse "tcp:$port" "tcp:$port"
-  if ($LASTEXITCODE -ne 0) { throw "Could not establish the ADB reverse tunnel on port $port." }
-  $reverseEstablished = $true
+  if (-not $ViewerOnly) {
+    Stop-StaleStreamerProcesses -Port $port
+  }
 
-  $appPath = & $adbPath -s $device.Serial shell pm path $appId
-  if ($LASTEXITCODE -eq 0 -and $appPath) {
-    Start-UsbDisplayApp -AdbPath $adbPath -Serial $device.Serial -Port $port -PairingToken $pairingToken -HostAddress $HostAddress -AppId $appId
-  } else {
-    Write-Warning "USB Display app ($appId) is not installed; install and open it on the tablet."
+  if ($device) {
+    Set-AdbReverseTunnel -AdbPath $adbPath -Serial $device.Serial -Port $port
+    $reverseEstablished = $true
+
+    $appPath = & $adbPath -s $device.Serial shell pm path $appId
+    if ($LASTEXITCODE -eq 0 -and $appPath) {
+      Start-UsbDisplayApp -AdbPath $adbPath -Serial $device.Serial -Port $port -PairingToken $pairingToken -HostAddress $HostAddress -AppId $appId
+    } else {
+      Write-Warning "USB Display app ($appId) is not installed; install and open it on the tablet."
+    }
   }
 
   if (-not $ViewerOnly) {
     Write-Host "Starting streamer with config: $streamerConfig"
     Push-Location $repoRoot
     try {
-      & $Executable --config $streamerConfig --serial $device.Serial
+      $streamerArgs = @("--config", $streamerConfig)
+      if ($device) { $streamerArgs += @("--serial", $device.Serial) }
+      & $Executable @streamerArgs
       $streamerExitCode = $LASTEXITCODE
     } finally {
       Pop-Location
@@ -69,7 +84,7 @@ try {
   }
 } finally {
   try {
-    if ($reverseEstablished -and -not $ViewerOnly) {
+    if ($reverseEstablished -and $device -and -not $ViewerOnly) {
       Invoke-AdbSessionCleanup -AdbPath $adbPath -Serial $device.Serial -Port $port -ForceStopApp:$ForceStopApp
     }
   } finally {

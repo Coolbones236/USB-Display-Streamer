@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -157,7 +158,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         val prefs = getSharedPreferences("usb_display", Context.MODE_PRIVATE)
         val extraHost = src?.getStringExtra("host")?.trim()
         if (!extraHost.isNullOrEmpty()) {
-            prefs.edit().putString("host", extraHost).apply()
+            prefs.edit().putString("host", extraHost).commit()
             return extraHost
         }
         return prefs.getString("host", "127.0.0.1")?.ifBlank { "127.0.0.1" } ?: "127.0.0.1"
@@ -167,7 +168,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         val prefs = getSharedPreferences("usb_display", Context.MODE_PRIVATE)
         val extraPort = src?.getIntExtra("port", -1) ?: -1
         if (extraPort in 1..65535) {
-            prefs.edit().putInt("port", extraPort).apply()
+            prefs.edit().putInt("port", extraPort).commit()
             return extraPort
         }
         return prefs.getInt("port", 27183).takeIf { it in 1..65535 } ?: 27183
@@ -175,13 +176,24 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
     private fun resolvePairingToken(src: Intent?): ByteArray? {
         val prefs = getSharedPreferences("usb_display", Context.MODE_PRIVATE)
-        val extraHex = src?.getStringExtra("token")
-        val parsedExtra = Protocol.parseHexToken(extraHex)
-        if (parsedExtra != null && extraHex != null) {
-            prefs.edit().putString("pairing_token", extraHex.trim().lowercase()).apply()
-            return parsedExtra
+        val rawExtra = src?.getStringExtra("token")
+        if (rawExtra != null) {
+            val cleanedExtra = rawExtra.replace("\r", "").replace("\n", "").trim()
+            val parsedExtra = Protocol.parseHexToken(cleanedExtra)
+            if (parsedExtra != null) {
+                prefs.edit().putString("pairing_token", cleanedExtra.lowercase()).commit()
+                Log.i("UsbDisplay", "Persisted pairing token from launch intent (${Protocol.maskToken(parsedExtra)})")
+                return parsedExtra
+            } else {
+                Log.w("UsbDisplay", "Ignoring invalid pairing token in launch intent (len=${cleanedExtra.length})")
+            }
         }
-        return Protocol.parseHexToken(prefs.getString("pairing_token", null))
+        val saved = prefs.getString("pairing_token", null)?.replace("\r", "")?.replace("\n", "")?.trim()
+        val parsedSaved = Protocol.parseHexToken(saved)
+        if (parsedSaved == null) {
+            Log.w("UsbDisplay", "No valid pairing token in intent or SharedPreferences")
+        }
+        return parsedSaved
     }
 
     override fun onResume() {
@@ -545,7 +557,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 val newHost = hostInput.text.toString().trim().ifBlank { "127.0.0.1" }
                 val newPort = portInput.text.toString().trim().toIntOrNull()
                     ?.takeIf { it in 1..65535 } ?: conn.currentPort
-                val tokenText = tokenInput.text.toString().trim()
+                val tokenText = tokenInput.text.toString().replace("\r", "").replace("\n", "").trim()
                 val editor = prefs.edit().putString("host", newHost).putInt("port", newPort)
                 val updatedToken = when {
                     tokenText.isEmpty() -> {
@@ -567,13 +579,13 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                         }
                     }
                 }
-                editor.apply()
+                editor.commit()
                 conn.updateEndpoint(newHost, newPort, updatedToken)
                 updateHostButtonLabel()
                 reconnect()
             }
             .setNeutralButton("Reset to USB") { _, _ ->
-                prefs.edit().putString("host", "127.0.0.1").apply()
+                prefs.edit().putString("host", "127.0.0.1").commit()
                 conn.updateEndpoint("127.0.0.1", conn.currentPort, resolvePairingToken(null))
                 updateHostButtonLabel()
                 reconnect()
@@ -658,12 +670,14 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     private fun updateHud(fps: Double) {
         if (!::hudStatus.isInitialized || !::inputForwardingButton.isInitialized) return
         val connected = state == "Connected"
+        val rejected = state.startsWith("Rejected:") || state.startsWith("ERR_")
         val config = cfg
         hudStatus.text = when {
             connected && config != null ->
                 "Streaming ${config.width}x${config.height} @ %.0f FPS".format(fps)
             connected -> "Streaming"
             !conn.isRunning || state == "Disconnected" -> "Disconnected"
+            rejected -> state.substringBefore(" —").take(52)
             else -> "Connecting"
         }
         inputForwardingButton.text = if (input.forwardingEnabled) {
@@ -674,7 +688,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         hudCollapsed.setTextColor(
             when {
                 connected -> 0xFF3DD68C.toInt()
-                !conn.isRunning || state == "Disconnected" -> 0xFFFF5C6C.toInt()
+                rejected || !conn.isRunning || state == "Disconnected" -> 0xFFFF5C6C.toInt()
                 else -> 0xFFF5B342.toInt()
             }
         )

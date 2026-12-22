@@ -79,6 +79,24 @@ std::string formatHexToken(const Token& token) {
   return result;
 }
 
+std::string maskRawToken(const uint8_t* data, std::size_t length) {
+  if (!data || length == 0) return "<missing (0 bytes)>";
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string prefix;
+  const std::size_t prefixBytes = std::min<std::size_t>(length, 2);
+  prefix.reserve(prefixBytes * 2);
+  for (std::size_t i = 0; i < prefixBytes; ++i) {
+    prefix.push_back(kHex[(data[i] >> 4) & 0x0F]);
+    prefix.push_back(kHex[data[i] & 0x0F]);
+  }
+  return prefix + "... (" + std::to_string(length) + "B/" +
+         std::to_string(length * 2) + "hex)";
+}
+
+std::string maskToken(const Token& token) {
+  return maskRawToken(token.data(), token.size());
+}
+
 bool loadOrCreateToken(const std::string& path, Token& out, std::string& hexOut,
                        std::string& error) {
   if (path.empty()) {

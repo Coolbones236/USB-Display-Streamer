@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 #include <vector>
 
 static uint64_t nowUs() {
@@ -177,6 +178,7 @@ static bool sendAll(SOCKET s, const uint8_t* p, size_t n) {
 }
 
 static bool recvAll(SOCKET s, uint8_t* p, size_t n) {
+  WSASetLastError(0);
   while (n) {
     int r = recv(s, (char*)p, (int)n, 0);
     if (r <= 0) return false;
@@ -199,8 +201,6 @@ bool Server::start() {
     wsaStarted_ = false;
     return false;
   }
-  BOOL on = TRUE;
-  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof on);
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons((u_short)port_);
@@ -259,6 +259,29 @@ void Server::dropClient() {
   if (activeClient_ != ~0ull) shutdown((SOCKET)activeClient_, SD_BOTH);
 }
 
+void Server::logLine(const std::string& message) const {
+  if (onLog) {
+    onLog(message);
+  } else {
+    std::printf("%s\n", message.c_str());
+    std::fflush(stdout);
+  }
+}
+
+void Server::sendRejectAndClose(uintptr_t sock, proto::RejectCode code,
+                                const std::string& detail) {
+  SOCKET c = (SOCKET)sock;
+  std::vector<uint8_t> payload;
+  payload.reserve(1 + detail.size());
+  payload.push_back(static_cast<uint8_t>(code));
+  payload.insert(payload.end(), detail.begin(), detail.end());
+  auto frame = proto::makeFrame(proto::REJECT, 0, nowUs(), payload.data(),
+                                static_cast<uint32_t>(payload.size()));
+  sendAll(c, frame.data(), frame.size());
+  shutdown(c, SD_SEND);
+  closeClient(sock);
+}
+
 void Server::closeClient(uintptr_t sock) {
   SOCKET c = INVALID_SOCKET;
   {
@@ -274,6 +297,20 @@ void Server::closeClient(uintptr_t sock) {
   }
 }
 
+static std::string formatPeerIp(const sockaddr_in& peer) {
+  char ip[INET_ADDRSTRLEN]{};
+  if (!inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip))) {
+    return "unknown";
+  }
+  return std::string(ip);
+}
+
+static std::string formatPeer(const sockaddr_in& peer) {
+  const std::string ip = formatPeerIp(peer);
+  if (ip == "unknown") return ip;
+  return ip + ":" + std::to_string(ntohs(peer.sin_port));
+}
+
 void Server::acceptLoop() {
   SOCKET ls;
   {
@@ -282,15 +319,22 @@ void Server::acceptLoop() {
   }
   if (ls == INVALID_SOCKET) return;
   while (running_) {
-    SOCKET c = accept(ls, nullptr, nullptr);
+    sockaddr_in peer{};
+    int peerLen = sizeof(peer);
+    SOCKET c = accept(ls, reinterpret_cast<sockaddr*>(&peer), &peerLen);
     if (c == INVALID_SOCKET) { if (running_) Sleep(100); continue; }
     {
       std::lock_guard<std::mutex> l(socketMu_);
       if (!running_) { closesocket(c); break; }
       activeClient_ = c;
     }
+    const std::string peerIp = formatPeerIp(peer);
+    const std::string peerAddr = formatPeer(peer);
+    logLine("[net] accepted TCP connection from " + peerAddr);
+
     u_long blocking = 0;
     if (ioctlsocket(c, FIONBIO, &blocking) == SOCKET_ERROR) {
+      logLine("[net] closing " + peerAddr + ": failed to set blocking socket mode");
       closeClient(c);
       continue;
     }
@@ -306,69 +350,156 @@ void Server::acceptLoop() {
     proto::Header h;
     DWORD to = 3000;
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
-    if (!recvAll(c, hb, sizeof hb)) { closeClient(c); continue; }
-    std::memcpy(&h, hb, sizeof h);
-    if (h.magic != proto::kMagic || h.type != proto::HELLO ||
-        (h.length != 7 && h.length != 7 + auth::kTokenBytes)) {
-      std::printf("[net] rejected client: invalid HELLO header (magic=0x%04x type=0x%02x len=%u)\n",
-                  static_cast<unsigned>(h.magic), static_cast<unsigned>(h.type),
-                  static_cast<unsigned>(h.length));
+    if (!recvAll(c, hb, sizeof hb)) {
+      const int err = WSAGetLastError();
+      logLine("[net] closing " + peerAddr +
+              ": did not receive 16-byte HELLO header (wsa=" + std::to_string(err) + ")");
       closeClient(c);
       continue;
     }
+    std::memcpy(&h, hb, sizeof h);
+    if (h.magic != proto::kMagic || h.type != proto::HELLO ||
+        (h.length != 7 && h.length != 7 + auth::kTokenBytes)) {
+      std::ostringstream oss;
+      oss << "invalid HELLO header (magic=0x" << std::hex << static_cast<unsigned>(h.magic)
+          << " type=0x" << static_cast<unsigned>(h.type) << std::dec << " len=" << h.length << ")";
+      logLine("[net] rejected " + peerAddr + ": " + proto::rejectCodeName(proto::ERR_PROTOCOL_VERSION) +
+              " - " + oss.str());
+      sendRejectAndClose(c, proto::ERR_PROTOCOL_VERSION, oss.str());
+      continue;
+    }
     std::vector<uint8_t> hello(h.length);
-    if (!recvAll(c, hello.data(), h.length)) { closeClient(c); continue; }
+    if (!recvAll(c, hello.data(), h.length)) {
+      const int err = WSAGetLastError();
+      logLine("[net] closing " + peerAddr +
+              ": truncated HELLO payload (expected " + std::to_string(h.length) +
+              "B, wsa=" + std::to_string(err) + ")");
+      closeClient(c);
+      continue;
+    }
     uint16_t screenWidth, screenHeight, refreshHz;
     std::memcpy(&screenWidth, hello.data(), 2);
     std::memcpy(&screenHeight, hello.data() + 2, 2);
     std::memcpy(&refreshHz, hello.data() + 4, 2);
     const uint8_t codecMask = hello[6];
+    const uint8_t* clientTokenPtr = (h.length > 7) ? (hello.data() + 7) : nullptr;
+    const std::size_t clientTokenLen = (h.length > 7) ? (h.length - 7) : 0;
+    {
+      std::ostringstream oss;
+      oss << "[net] HELLO from " << peerAddr << ": " << screenWidth << "x" << screenHeight
+          << "@" << refreshHz << "Hz codec_mask=0x" << std::hex << static_cast<unsigned>(codecMask)
+          << std::dec << " token=" << auth::maskRawToken(clientTokenPtr, clientTokenLen);
+      logLine(oss.str());
+    }
     if (!screenWidth || !screenHeight || !refreshHz || !codecMask || (codecMask & ~0x03)) {
-      std::printf("[net] rejected client: invalid HELLO parameters (%ux%u@%u mask=0x%02x)\n",
-                  static_cast<unsigned>(screenWidth), static_cast<unsigned>(screenHeight),
-                  static_cast<unsigned>(refreshHz), static_cast<unsigned>(codecMask));
-      closeClient(c);
+      std::ostringstream oss;
+      oss << "invalid HELLO parameters (" << screenWidth << "x" << screenHeight << "@" << refreshHz
+          << "Hz codec_mask=0x" << std::hex << static_cast<unsigned>(codecMask) << ")";
+      logLine("[net] rejected " + peerAddr + ": " + proto::rejectCodeName(proto::ERR_PROTOCOL_VERSION) +
+              " - " + oss.str());
+      sendRejectAndClose(c, proto::ERR_PROTOCOL_VERSION, oss.str());
       continue;
     }
     {
       std::lock_guard<std::mutex> l(authMu_);
       if (tokenRequired_) {
-        const bool hasToken = h.length == 7 + auth::kTokenBytes;
+        const bool hasToken = (clientTokenLen == auth::kTokenBytes);
         const bool hasValidToken =
             hasToken &&
-            auth::constantTimeEqual(hello.data() + 7, expectedToken_.data(), auth::kTokenBytes);
+            auth::constantTimeEqual(clientTokenPtr, expectedToken_.data(), auth::kTokenBytes);
+        const std::string expectedMasked = auth::maskToken(expectedToken_);
+        const std::string clientMasked = auth::maskRawToken(clientTokenPtr, clientTokenLen);
         if (!hasValidToken) {
-          std::printf("[net] rejected client: %s pairing token (relaunch tablet app via script)\n",
-                      hasToken ? "wrong" : "missing");
-          closeClient(c);
+          const std::string detail =
+              std::string(hasToken ? "wrong" : "missing") +
+              " pairing token (relaunch via script or update token in Host settings)";
+          logLine("[net] rejected " + peerAddr + ": " + proto::rejectCodeName(proto::ERR_BAD_TOKEN) +
+                  " - " + (hasToken ? "token mismatch" : "token missing") +
+                  " [client=" + clientMasked + ", expected=" + expectedMasked + "]");
+          sendRejectAndClose(c, proto::ERR_BAD_TOKEN, detail);
+          if (onBadToken) onBadToken(peerIp);
           continue;
         }
+        logLine("[net] auth OK for " + peerAddr + " [token=" + clientMasked + "]");
+      } else {
+        logLine("[net] auth skipped for " + peerAddr + " (token_required=false)");
       }
     }
-    auto cfg = makeConfig ? makeConfig() : std::vector<uint8_t>{};
-    if (cfg.empty() && makeConfig) {
-      // Display/capture/encoder startup can take a couple of seconds; wait briefly
-      // rather than immediately dropping an already-authenticated tablet.
-      const auto readyDeadline =
-          std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
-      while (running_ && cfg.empty() && std::chrono::steady_clock::now() < readyDeadline) {
-        Sleep(50);
-        cfg = makeConfig();
+
+    auto waitForConfig = [&](int waitMs) {
+      auto result = makeConfig ? makeConfig() : std::vector<uint8_t>{};
+      if (result.empty() && makeConfig && waitMs > 0) {
+        const auto readyDeadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+        while (running_ && result.empty() && std::chrono::steady_clock::now() < readyDeadline) {
+          Sleep(50);
+          result = makeConfig();
+        }
       }
-    }
+      return result;
+    };
+
+    auto cfg = waitForConfig(2500);
     if (cfg.empty()) {
       if (running_) {
-        std::printf(
-            "[net] streamer not ready yet (waiting for display/capture/encoder); closing connection\n");
+        NotReadyInfo info;
+        if (getNotReadyInfo) info = getNotReadyInfo();
+        if (info.detail.empty()) {
+          info.detail = "PC streamer not ready yet (waiting for virtual display/capture/encoder)";
+        }
+        logLine("[net] rejected " + peerAddr + ": " + proto::rejectCodeName(info.code) +
+                " - " + info.detail);
+        sendRejectAndClose(c, info.code, info.detail);
+      } else {
+        closeClient(c);
       }
-      closeClient(c);
       continue;
     }
+
     if (cfg[0] > 1 || !(codecMask & (1u << cfg[0]))) {
-      std::printf("[net] client does not support configured codec\n");
-      closeClient(c);
-      continue;
+      const char* configuredName = (cfg[0] == 1) ? "hevc" : "h264";
+      const bool wantHevc = (cfg[0] == 0);
+      const char* fallbackName = wantHevc ? "hevc" : "h264";
+      const bool altSupported = (codecMask & (1u << (wantHevc ? 1u : 0u))) != 0;
+      bool recovered = false;
+      if (altSupported && requestCodecFallback && requestCodecFallback(wantHevc)) {
+        logLine("[net] codec mismatch for " + peerAddr + ": tablet does not advertise " +
+                configuredName + "; falling back to " + fallbackName);
+        const auto fallbackDeadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        while (running_ && std::chrono::steady_clock::now() < fallbackDeadline) {
+          Sleep(50);
+          auto nextCfg = makeConfig ? makeConfig() : std::vector<uint8_t>{};
+          if (!nextCfg.empty() && nextCfg[0] <= 1 && (codecMask & (1u << nextCfg[0]))) {
+            cfg = std::move(nextCfg);
+            recovered = true;
+            break;
+          }
+        }
+      }
+      if (!recovered) {
+        std::ostringstream oss;
+        oss << "tablet codec_mask=0x" << std::hex << static_cast<unsigned>(codecMask)
+            << " does not support PC codec " << configuredName;
+        logLine("[net] rejected " + peerAddr + ": " +
+                proto::rejectCodeName(proto::ERR_CODEC_MISMATCH) + " - " + oss.str());
+        sendRejectAndClose(c, proto::ERR_CODEC_MISMATCH, oss.str());
+        continue;
+      }
     }
+
+    {
+      uint16_t cw = 0, ch = 0, cf = 0;
+      if (cfg.size() >= 7) {
+        std::memcpy(&cw, &cfg[1], 2);
+        std::memcpy(&ch, &cfg[3], 2);
+        std::memcpy(&cf, &cfg[5], 2);
+      }
+      logLine("[net] codec OK (" + std::string(cfg[0] == 1 ? "hevc" : "h264") + ") - sending CONFIG " +
+              std::to_string(cw) + "x" + std::to_string(ch) + "@" + std::to_string(cf) + "fps to " +
+              peerAddr);
+    }
+
     to = 0;  // blocking reads from here on
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
 
@@ -376,13 +507,13 @@ void Server::acceptLoop() {
     clientAlive_ = true;
     ++clientGeneration_;
     stats_.connected = true;
-    std::printf("[net] client connected\n");
+    logLine("[net] client connected (" + peerAddr + ")");
 
     enqueue(proto::makeFrame(proto::CONFIG, 0, nowUs(), cfg.data(), (uint32_t)cfg.size()), false);
     if (onClientReady) onClientReady();
 
     std::thread tx(&Server::senderLoop, this, (uintptr_t)c);
-    readerLoop((uintptr_t)c);  // returns on disconnect
+    const std::string disconnectReason = readerLoop((uintptr_t)c);  // returns on disconnect
 
     clientAlive_ = false;
     cv_.notify_all();
@@ -390,20 +521,31 @@ void Server::acceptLoop() {
     if (onClientDisconnected) onClientDisconnected();
     closeClient(c);
     stats_.connected = false;
-    std::printf("[net] client disconnected\n");
+    logLine("[net] client disconnected (" + peerAddr + "): " + disconnectReason);
   }
 }
 
-void Server::readerLoop(uintptr_t sock) {
+std::string Server::readerLoop(uintptr_t sock) {
   SOCKET s = (SOCKET)sock;
   for (;;) {
     uint8_t hb[proto::kHeaderSize];
-    if (!recvAll(s, hb, sizeof hb)) return;
+    if (!recvAll(s, hb, sizeof hb)) {
+      const int err = WSAGetLastError();
+      return err == 0 ? "peer closed connection" : ("recv error wsa=" + std::to_string(err));
+    }
     proto::Header h;
     std::memcpy(&h, hb, sizeof h);
-    if (h.magic != proto::kMagic || h.length > (1u << 16)) return;  // desync -> drop connection
+    if (h.magic != proto::kMagic || h.length > (1u << 16)) {
+      std::ostringstream oss;
+      oss << "protocol desync (magic=0x" << std::hex << static_cast<unsigned>(h.magic)
+          << std::dec << " len=" << h.length << ")";
+      return oss.str();
+    }
     std::vector<uint8_t> payload(h.length);
-    if (h.length && !recvAll(s, payload.data(), h.length)) return;
+    if (h.length && !recvAll(s, payload.data(), h.length)) {
+      const int err = WSAGetLastError();
+      return err == 0 ? "peer closed mid-frame" : ("payload recv error wsa=" + std::to_string(err));
+    }
 
     switch (h.type) {
       case proto::PING:

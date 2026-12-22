@@ -20,6 +20,10 @@ bool parseHexToken(const std::string& text, Token& out);
 // Formats a 16-byte token as 32 lowercase hexadecimal characters.
 std::string formatHexToken(const Token& token);
 
+// Returns a masked representation suitable for logs (first 4 hex chars + byte/hex length).
+std::string maskToken(const Token& token);
+std::string maskRawToken(const uint8_t* data, std::size_t length);
+
 // Loads the pairing token from `path`, or generates and persists a new random token if missing.
 bool loadOrCreateToken(const std::string& path, Token& out, std::string& hexOut,
                        std::string& error);

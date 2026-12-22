@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cwchar>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -108,6 +109,7 @@ struct WindowData {
   HWND rttValue = nullptr;
   HWND droppedValue = nullptr;
   std::vector<HWND> allControls;
+  std::deque<std::wstring> logLines;
   bool adbRunning = false;
   bool viewerRunning = false;
   std::shared_ptr<ScriptResultQueue> scriptResults =
@@ -469,14 +471,51 @@ bool startBackground(std::function<void()> action) {
   }
 }
 
+void renderActivityLog(WindowData& data) {
+  if (!data.status) return;
+  std::wstring combined;
+  for (std::size_t i = 0; i < data.logLines.size(); ++i) {
+    if (i > 0) combined += L"\r\n";
+    combined += data.logLines[i];
+  }
+  setText(data.status, combined);
+  const int len = static_cast<int>(combined.size());
+  SendMessageW(data.status, EM_SETSEL, static_cast<WPARAM>(len), static_cast<LPARAM>(len));
+  SendMessageW(data.status, EM_SCROLLCARET, 0, 0);
+}
+
+void appendActivityLog(WindowData& data, const std::wstring& text) {
+  if (text.empty()) return;
+  constexpr std::size_t kMaxLogLines = 250;
+  std::wstring normalized = normalizeNewlines(text);
+  std::size_t start = 0;
+  while (start <= normalized.size()) {
+    const auto crlf = normalized.find(L"\r\n", start);
+    const std::wstring line = (crlf == std::wstring::npos)
+                                  ? normalized.substr(start)
+                                  : normalized.substr(start, crlf - start);
+    if (!line.empty()) {
+      if (data.logLines.size() >= kMaxLogLines) data.logLines.pop_front();
+      data.logLines.push_back(line);
+    }
+    if (crlf == std::wstring::npos) break;
+    start = crlf + 2;
+  }
+  renderActivityLog(data);
+}
+
 void setStatus(WindowData& data, const std::wstring& text) {
-  setText(data.status, normalizeNewlines(text));
+  appendActivityLog(data, text);
 }
 
 void updateControls(WindowData& data) {
   const std::string notice = data.state->consumeHostNotice();
   if (!notice.empty()) {
-    setStatus(data, toWide(notice));
+    appendActivityLog(data, toWide(notice));
+  }
+  const auto logs = data.state->drainLogs();
+  for (const auto& entry : logs) {
+    appendActivityLog(data, toWide(entry));
   }
 
   const bool streaming = data.state->isStreaming();
@@ -650,7 +689,6 @@ void rebuildForDpi(HWND window, WindowData& data, UINT newDpi) {
   StreamConfig snapshot = data.config;
   std::wstring ignoreError;
   readControls(data, snapshot, ignoreError);
-  const std::wstring currentStatus = getText(data.status);
   for (HWND ctrl : data.allControls) {
     if (ctrl) DestroyWindow(ctrl);
   }
@@ -658,7 +696,7 @@ void rebuildForDpi(HWND window, WindowData& data, UINT newDpi) {
   data.dpi = newDpi;
   data.config = snapshot;
   createControls(window, data);
-  setText(data.status, currentStatus);
+  renderActivityLog(data);
   updateControls(data);
   EnableWindow(data.adbCheck, data.adbRunning ? FALSE : TRUE);
   EnableWindow(data.viewer, data.viewerRunning ? FALSE : TRUE);
@@ -924,6 +962,13 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
 }
 
 }  // namespace
+
+bool focusExistingWindow() {
+  HWND existing = FindWindowW(kWindowClass, nullptr);
+  if (!existing) return false;
+  restoreFromTray(existing);
+  return true;
+}
 
 int run(const std::string& configPath, StreamConfig config, HostControlState& state,
         std::atomic<bool>& processRunning) {

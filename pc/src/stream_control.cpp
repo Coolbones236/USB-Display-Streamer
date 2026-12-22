@@ -354,6 +354,21 @@ std::string HostControlState::consumeHostNotice() {
   return out;
 }
 
+void HostControlState::appendLog(const std::string& line) {
+  if (line.empty()) return;
+  std::lock_guard<std::mutex> lock(logMutex_);
+  constexpr std::size_t kMaxPendingLogs = 200;
+  if (pendingLogs_.size() >= kMaxPendingLogs) pendingLogs_.pop_front();
+  pendingLogs_.push_back(line);
+}
+
+std::vector<std::string> HostControlState::drainLogs() {
+  std::lock_guard<std::mutex> lock(logMutex_);
+  std::vector<std::string> out(pendingLogs_.begin(), pendingLogs_.end());
+  pendingLogs_.clear();
+  return out;
+}
+
 void HostControlState::setConnected(bool connected) noexcept {
   connected_.store(connected, std::memory_order_release);
 }

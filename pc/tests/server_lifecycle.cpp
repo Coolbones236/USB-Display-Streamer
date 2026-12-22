@@ -50,6 +50,33 @@ static bool sendFrame(SOCKET client, const std::vector<uint8_t>& frame) {
   return true;
 }
 
+static bool waitForRejectAndClose(SOCKET client, proto::RejectCode expectedCode) {
+  std::vector<uint8_t> received;
+  char bytes[256];
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  bool closed = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const int result = recv(client, bytes, sizeof bytes, 0);
+    if (result > 0) {
+      received.insert(received.end(), reinterpret_cast<uint8_t*>(bytes),
+                      reinterpret_cast<uint8_t*>(bytes) + result);
+      continue;
+    }
+    if (result == 0 || (result == SOCKET_ERROR && WSAGetLastError() != WSAETIMEDOUT)) {
+      closed = true;
+      break;
+    }
+  }
+  if (!closed || received.size() < proto::kHeaderSize + 1) return false;
+  proto::Header h{};
+  std::memcpy(&h, received.data(), sizeof h);
+  if (h.magic != proto::kMagic || h.type != proto::REJECT || h.length < 1 ||
+      received.size() < proto::kHeaderSize + h.length) {
+    return false;
+  }
+  return received[proto::kHeaderSize] == static_cast<uint8_t>(expectedCode);
+}
+
 static bool waitForClose(SOCKET client) {
   char bytes[256];
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -109,27 +136,42 @@ int main() {
   server.onClientReady = [&] { ready = true; };
   if (!server.start()) { WSACleanup(); return 3; }
 
-  // 2. Client without pairing token must be rejected.
+  // 2. Client without pairing token must receive REJECT(ERR_BAD_TOKEN) and close.
   {
     SOCKET unauth = connectLoopback(port);
     if (unauth == INVALID_SOCKET) { server.stop(); WSACleanup(); return 12; }
     const uint8_t hello[] = {0x80, 0x07, 0x38, 0x04, 60, 0, 1};
     sendFrame(unauth, proto::makeFrame(proto::HELLO, 0, 0, hello, sizeof hello));
-    const bool rejected = waitForClose(unauth);
+    const bool rejected = waitForRejectAndClose(unauth, proto::ERR_BAD_TOKEN);
     closesocket(unauth);
     if (!rejected || ready.load()) { server.stop(); WSACleanup(); return 13; }
   }
 
-  // 3. Client with wrong pairing token must be rejected.
+  // 3. Client with wrong pairing token must receive REJECT(ERR_BAD_TOKEN) and close.
   {
     SOCKET wrong = connectLoopback(port);
     if (wrong == INVALID_SOCKET) { server.stop(); WSACleanup(); return 14; }
     std::vector<uint8_t> hello = {0x80, 0x07, 0x38, 0x04, 60, 0, 1};
     for (uint8_t b : created) hello.push_back(static_cast<uint8_t>(b ^ 0xFF));
     sendFrame(wrong, proto::makeFrame(proto::HELLO, 0, 0, hello.data(), (uint32_t)hello.size()));
-    const bool rejected = waitForClose(wrong);
+    const bool rejected = waitForRejectAndClose(wrong, proto::ERR_BAD_TOKEN);
     closesocket(wrong);
     if (!rejected || ready.load()) { server.stop(); WSACleanup(); return 15; }
+  }
+
+  // 3b. Client with valid token but incompatible codec must receive REJECT(ERR_CODEC_MISMATCH).
+  {
+    streamReady = true;
+    SOCKET badCodec = connectLoopback(port);
+    if (badCodec == INVALID_SOCKET) { server.stop(); WSACleanup(); return 17; }
+    // Server's makeConfig returns codec=0 (H.264), client advertises only bit1 (HEVC=0x02).
+    std::vector<uint8_t> hello = {0x80, 0x07, 0x38, 0x04, 60, 0, 0x02};
+    hello.insert(hello.end(), created.begin(), created.end());
+    sendFrame(badCodec, proto::makeFrame(proto::HELLO, 0, 0, hello.data(), (uint32_t)hello.size()));
+    const bool rejected = waitForRejectAndClose(badCodec, proto::ERR_CODEC_MISMATCH);
+    closesocket(badCodec);
+    streamReady = false;
+    if (!rejected || ready.load()) { server.stop(); WSACleanup(); return 18; }
   }
 
   // 4. Client with valid pairing token waits briefly for stream readiness, connects,
