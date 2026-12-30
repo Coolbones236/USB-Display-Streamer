@@ -100,6 +100,9 @@ bool loadConfig(const std::string& path, Config& cfg, std::string& error) {
       } else if (key == "match_tablet_mode") {
         if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
         parsed.matchTabletMode = flag;
+      } else if (key == "move_windows_on_stop") {
+        if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+        parsed.moveWindowsOnStop = flag;
       } else if (key == "display_hz") {
         if (!parseInt(value, number)) return fail(key, "expected an integer");
         if (number < 24 || number > 360) return fail(key, "must be in range 24..360");

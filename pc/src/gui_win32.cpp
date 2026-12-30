@@ -63,6 +63,7 @@ constexpr int kDisplaySettingsId = 1019;
 constexpr int kCopyTokenId = 1020;
 constexpr int kAutoStartId = 1021;
 constexpr int kClearLogId = 1022;
+constexpr int kMoveWindowsOnStopId = 1023;
 
 constexpr UINT kTrayShowId = 2001;
 constexpr UINT kTrayStartId = 2002;
@@ -157,6 +158,7 @@ struct WindowData {
   HWND lanMode = nullptr;
   HWND audioEnabled = nullptr;
   HWND autoStart = nullptr;
+  HWND moveWindowsOnStop = nullptr;
   HWND start = nullptr;
   HWND stop = nullptr;
   HWND save = nullptr;
@@ -582,6 +584,8 @@ bool readControls(WindowData& data, StreamConfig& config, std::wstring& error) {
   config.bindAddress = lanChecked ? "0.0.0.0" : "127.0.0.1";
   config.audioEnabled = SendMessageW(data.audioEnabled, BM_GETCHECK, 0, 0) == BST_CHECKED;
   config.matchTabletMode = SendMessageW(data.matchTablet, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  config.moveWindowsOnStop =
+      SendMessageW(data.moveWindowsOnStop, BM_GETCHECK, 0, 0) == BST_CHECKED;
   return true;
 }
 
@@ -1302,8 +1306,10 @@ void createControls(HWND window, WindowData& data) {
   data.audioEnabled = addCheckbox(data, window, L"Stream PC Audio", 264, 350, 138, 24, kAudioId);
   data.lanMode = addCheckbox(data, window, L"Allow LAN / Wi-Fi", 414, 350, 152, 24, kLanModeId);
 
-  data.autoStart = addCheckbox(data, window, L"Start with Windows (minimized to tray)",
-                               128, 386, 310, 24, kAutoStartId);
+  data.autoStart = addCheckbox(data, window, L"Start with Windows (in tray)",
+                               128, 386, 256, 24, kAutoStartId);
+  data.moveWindowsOnStop = addCheckbox(data, window, L"Return apps to primary on stop",
+                                       396, 386, 242, 24, kMoveWindowsOnStopId);
 
   // Quick utility bar (y = 432..464)
   data.adbCheck = addButton(data, window, L"Run ADB Check", 16, 432, 206, 32, kAdbId);
@@ -1341,6 +1347,8 @@ void createControls(HWND window, WindowData& data) {
                data.config.bindAddress != "127.0.0.1" ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(data.matchTablet, BM_SETCHECK,
                data.config.matchTabletMode ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(data.moveWindowsOnStop, BM_SETCHECK,
+               data.config.moveWindowsOnStop ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(data.autoStart, BM_SETCHECK,
                isAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
 }
@@ -1397,6 +1405,16 @@ void handleCommand(HWND window, WindowData& data, int id) {
       SendMessageW(data.autoStart, BM_SETCHECK, enable ? BST_UNCHECKED : BST_CHECKED, 0);
       setStatus(data, L"Could not update Windows startup setting.");
     }
+    return;
+  }
+  if (id == kMoveWindowsOnStopId) {
+    const bool enable =
+        SendMessageW(data.moveWindowsOnStop, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    data.config.moveWindowsOnStop = enable;
+    data.activeConfig.moveWindowsOnStop = enable;
+    if (data.state) data.state->setMoveWindowsOnStop(enable);
+    setStatus(data, enable ? L"Enabled returning virtual-display apps to primary monitor on stop/disconnect."
+                           : L"Disabled returning virtual-display apps to primary monitor on stop/disconnect.");
     return;
   }
   if (id == kClearLogId) {

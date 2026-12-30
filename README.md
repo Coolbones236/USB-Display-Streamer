@@ -143,7 +143,7 @@ flowchart LR
   - **Display / Refresh / Display...:** Pick any attached monitor, refresh the list, or jump straight to Windows Display Settings.
   - **Resolution & Match Tablet Size:** Manually choose `W × H` or auto-match the virtual monitor to the tablet's native resolution, aspect ratio, and refresh rate.
   - **Port / Bitrate / FPS / Codec / Encoder:** Live-editable stream parameters (`auto`, `nvenc`, `amf`, `qsv`, `mf`, `software`).
-  - **Toggles:** **Stream PC Audio**, **Allow LAN / Wi-Fi**, and **Start with Windows (minimized to tray)**.
+  - **Toggles:** **Stream PC Audio**, **Allow LAN / Wi-Fi**, **Start with Windows (in tray)**, and **Return apps to primary on stop** (automatically moves open, maximized, and minimized apps on the virtual display back to your primary monitor whenever you click **Stop Stream**, close/disconnect the tablet viewer, or close the desktop app).
 - **Quick Utility Bar:** **Run ADB Check**, **Launch Android Viewer**, and **Copy Pairing Token**.
 - **`02 // ACTIVITY LOG`:** Scrollable monospace diagnostics showing live `[net]`, `[auth]`, `[display]`, `[encoder]`, and `[adb]` events (with one-click **Clear**).
 - **Window Lifecycle:** Only one instance runs at a time (re-launching focuses the open window). **`_`** minimizes to the taskbar, **Minimize to Tray** hides to the notification area, and **`X`** stops streaming, frees port `27183`, clears ADB tunnels, and exits cleanly.
@@ -173,6 +173,7 @@ flowchart LR
 | `[display]` | `monitor_match` | `Virtual Display Driver` | Substring of monitor device string or GDI name (`display_name` also accepted) |
 | | `apply_mode` | `true` | Apply target resolution/refresh rate to the virtual monitor on startup |
 | | `match_tablet_mode` | `false` | Auto-switch virtual monitor to match the tablet's native resolution, aspect & Hz |
+| | `move_windows_on_stop` | `true` | Move apps from the virtual display back to the primary monitor on Stop Stream, tablet disconnect, or app exit |
 | | `display_hz` | `60` | Minimum refresh rate applied to the virtual monitor (`24–360`) |
 | `[net]` | `port` | `27183` | TCP port (USB loopback via `adb reverse`, or LAN when `bind_address` is set) |
 | | `bind_address` | `127.0.0.1` | `127.0.0.1` for USB-only, or `0.0.0.0` for LAN/Wi-Fi *(enforces token + AES-GCM)* |

@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
   }
   StreamConfig streamConfig{cfg.monitorMatch, cfg.width, cfg.height, cfg.port, cfg.bindAddress,
                             cfg.bitrateKbps, cfg.fps, cfg.hevc ? "hevc" : "h264", cfg.encoder,
-                            cfg.audioEnabled, cfg.matchTabletMode};
+                            cfg.audioEnabled, cfg.matchTabletMode, cfg.moveWindowsOnStop};
   if (!readStreamConfig(cfgPath, streamConfig, configError) &&
       configError.find("cannot open config file") != 0) {
     std::fprintf(stderr, "[cfg] %s\n", configError.c_str());
@@ -152,6 +152,7 @@ int main(int argc, char** argv) {
   cfg.encoder = streamConfig.encoder;
   cfg.audioEnabled = streamConfig.audioEnabled;
   cfg.matchTabletMode = streamConfig.matchTabletMode;
+  cfg.moveWindowsOnStop = streamConfig.moveWindowsOnStop;
 
   SetConsoleCtrlHandler(
       [](DWORD ctrlType) -> BOOL {
@@ -172,6 +173,7 @@ int main(int argc, char** argv) {
   Stats stats;
   HostControlState controlState;
   controlState.setStreaming(true);
+  controlState.setMoveWindowsOnStop(cfg.moveWindowsOnStop);
   controlState.setActivePort(cfg.port);
 
   std::mutex logPrintMu;
@@ -228,6 +230,27 @@ int main(int argc, char** argv) {
   std::atomic<bool> streamReady{false};
   std::atomic<bool> streamingActiveFlag{true};
   std::atomic<bool> audioEnabledFlag{cfg.audioEnabled};
+  std::atomic<bool> suppressRescueOnDrop{false};
+  std::mutex rescueMu;
+  std::mutex monitorMatchMu;
+  std::string sharedMonitorMatch = cfg.monitorMatch;
+  auto rescueVirtualDisplayWindows = [&](const char* reason) {
+    if (!controlState.moveWindowsOnStop()) return;
+    std::lock_guard<std::mutex> lk(rescueMu);
+    std::string matchCopy;
+    {
+      std::lock_guard<std::mutex> mk(monitorMatchMu);
+      matchCopy = sharedMonitorMatch;
+    }
+    MonitorInfo virtualMon;
+    if (!display::find(matchCopy, virtualMon)) return;
+    const int moved = display::moveWindowsToPrimary(virtualMon);
+    if (moved > 0) {
+      logEvent("[display] moved " + std::to_string(moved) +
+               (moved == 1 ? " window" : " windows") +
+               " from virtual display back to primary monitor (" + reason + ")");
+    }
+  };
   std::atomic<int> requestedCodecOverride{-1};  // -1 none, 0 h264, 1 hevc
   std::atomic<bool> rePairRequested{false};
   std::atomic<int> tabletDisplayW{0}, tabletDisplayH{0}, tabletDisplayHz{0};
@@ -272,10 +295,16 @@ int main(int argc, char** argv) {
     tabletDisplayPending.store(true, std::memory_order_release);
   };
   server.onClientReady = [&] {
+    suppressRescueOnDrop.store(false, std::memory_order_release);
     resetAdaptiveBitrate.store(true, std::memory_order_release);
     encoder.requestKeyframe();
   };
-  server.onClientDisconnected = [&] { input.releaseAll(); };
+  server.onClientDisconnected = [&] {
+    input.releaseAll();
+    if (!suppressRescueOnDrop.exchange(false, std::memory_order_acq_rel)) {
+      rescueVirtualDisplayWindows("client disconnected");
+    }
+  };
   server.onIdrRequest = [&] { encoder.requestKeyframe(); };
   server.onTouch([&](const proto::TouchEvent* e, int n) { if (cfg.inputEnabled) input.handle(e, n); });
   server.onScroll([&](float x, float y, float cx, float cy) {
@@ -456,12 +485,14 @@ int main(int argc, char** argv) {
                                   (applied.codec == "hevc") != cfg.hevc ||
                                   applied.encoder != cfg.encoder;
       const bool audioChanged = applied.audioEnabled != cfg.audioEnabled;
+      const bool moveWindowsChanged = applied.moveWindowsOnStop != cfg.moveWindowsOnStop;
 
       bool netOk = true;
       if (netChanged) {
         const int oldPort = cfg.port;
         const std::string oldBind = cfg.bindAddress;
         streamReady = false;
+        suppressRescueOnDrop.store(true, std::memory_order_release);
         server.stop();
         server.setPort(applied.port);
         server.setBindAddress(applied.bindAddress);
@@ -493,6 +524,10 @@ int main(int argc, char** argv) {
 
       if (captureChanged) {
         cfg.monitorMatch = applied.displayName;
+        {
+          std::lock_guard<std::mutex> mk(monitorMatchMu);
+          sharedMonitorMatch = cfg.monitorMatch;
+        }
         cfg.width = applied.width;
         cfg.height = applied.height;
         cfg.fps = applied.fps;
@@ -502,6 +537,7 @@ int main(int argc, char** argv) {
         capReady = false;
         encReady = false;
         hasPendingFrame = false;
+        suppressRescueOnDrop.store(true, std::memory_order_release);
         server.dropClient();
       }
       if (encoderChanged) {
@@ -514,13 +550,19 @@ int main(int argc, char** argv) {
         streamHevc = cfg.hevc;
         streamReady = false;
         encReady = false;
+        suppressRescueOnDrop.store(true, std::memory_order_release);
         server.dropClient();
       }
       if (audioChanged) {
         cfg.audioEnabled = applied.audioEnabled;
         audioEnabledFlag = cfg.audioEnabled;
       }
-      if (netOk && (captureChanged || encoderChanged || netChanged || audioChanged)) {
+      if (moveWindowsChanged) {
+        cfg.moveWindowsOnStop = applied.moveWindowsOnStop;
+        controlState.setMoveWindowsOnStop(cfg.moveWindowsOnStop);
+      }
+      if (netOk && (captureChanged || encoderChanged || netChanged || audioChanged ||
+                    moveWindowsChanged)) {
         controlState.setHostNotice("Settings applied live.");
       }
       nextEncodeTime = Clock::now();
@@ -539,9 +581,11 @@ int main(int argc, char** argv) {
         streamingActiveFlag = false;
         streamReady = false;
         hasPendingFrame = false;
+        suppressRescueOnDrop.store(true, std::memory_order_release);
         server.dropClient();
         controlState.setStreaming(false);
         controlState.setConnected(false);
+        rescueVirtualDisplayWindows("stream stopped");
         break;
       case StreamCommand::None:
         break;
@@ -578,6 +622,7 @@ int main(int argc, char** argv) {
             capReady = false;
             encReady = false;
             hasPendingFrame = false;
+            suppressRescueOnDrop.store(true, std::memory_order_release);
             server.dropClient();
           }
         }
@@ -656,8 +701,10 @@ int main(int argc, char** argv) {
                  "x" + std::to_string(encHeight));
       }
       // The tablet only learns the size from CONFIG, so make it reconnect if it changed.
-      if (server.hasClient() && (streamWidth != encWidth || streamHeight != encHeight))
+      if (server.hasClient() && (streamWidth != encWidth || streamHeight != encHeight)) {
+        suppressRescueOnDrop.store(true, std::memory_order_release);
         server.dropClient();
+      }
       streamWidth = encWidth;
       streamHeight = encHeight;
       streamFps = effectiveFps;
@@ -805,8 +852,10 @@ int main(int argc, char** argv) {
   controlState.setStreaming(false);
   controlState.setConnected(false);
   adb::cancelPending();
+  suppressRescueOnDrop.store(true, std::memory_order_release);
   server.stop();  // Release the TCP port immediately on close.
   audio.stop();
+  rescueVirtualDisplayWindows("application closing");
   if (adbThread.joinable()) adbThread.join();
   if (guiThread.joinable()) guiThread.join();
   g_shutdownComplete.store(true, std::memory_order_release);

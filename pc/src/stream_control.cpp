@@ -115,7 +115,8 @@ bool readStreamConfig(const std::string& path, StreamConfig& config, std::string
     const std::string key = trim(line.substr(0, equals));
     const std::string value = trim(line.substr(equals + 1));
     const bool displayKey =
-        (key == "display_name" || key == "monitor_match" || key == "match_tablet_mode") &&
+        (key == "display_name" || key == "monitor_match" || key == "match_tablet_mode" ||
+         key == "move_windows_on_stop") &&
         (section.empty() || section == "display" || section == "stream");
     const bool netKey = (key == "port" || key == "bind_address") &&
         (section.empty() || section == "net");
@@ -133,6 +134,9 @@ bool readStreamConfig(const std::string& path, StreamConfig& config, std::string
       if (key == "match_tablet_mode") {
         if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
         parsed.matchTabletMode = flag;
+      } else if (key == "move_windows_on_stop") {
+        if (!parseBool(value, flag)) return fail(key, "must be true, false, 1, or 0");
+        parsed.moveWindowsOnStop = flag;
       } else {
         parsed.displayName = value;
       }
@@ -198,8 +202,8 @@ bool writeStreamConfig(const std::string& path, const StreamConfig& config, std:
     }
   }
 
-  bool hasDisplay = false, hasMatchTablet = false, hasPort = false, hasBind = false,
-       hasWidth = false, hasHeight = false, hasBitrate = false, hasFps = false,
+  bool hasDisplay = false, hasMatchTablet = false, hasMoveWindows = false, hasPort = false,
+       hasBind = false, hasWidth = false, hasHeight = false, hasBitrate = false, hasFps = false,
        hasCodec = false, hasEncoder = false, hasAudio = false;
   const std::string widthValue = std::to_string(config.width);
   const std::string heightValue = std::to_string(config.height);
@@ -208,6 +212,7 @@ bool writeStreamConfig(const std::string& path, const StreamConfig& config, std:
   const std::string fpsValue = std::to_string(config.fps);
   const std::string audioValue = config.audioEnabled ? "true" : "false";
   const std::string matchTabletValue = config.matchTabletMode ? "true" : "false";
+  const std::string moveWindowsValue = config.moveWindowsOnStop ? "true" : "false";
   std::string section;
   for (auto& line : lines) {
     const std::string content = trim(line);
@@ -227,6 +232,9 @@ bool writeStreamConfig(const std::string& path, const StreamConfig& config, std:
     } else if (section == "display" && key == "match_tablet_mode") {
       value = &matchTabletValue;
       found = &hasMatchTablet;
+    } else if (section == "display" && key == "move_windows_on_stop") {
+      value = &moveWindowsValue;
+      found = &hasMoveWindows;
     } else if (section == "net" && key == "port") {
       value = &portValue;
       found = &hasPort;
@@ -268,11 +276,14 @@ bool writeStreamConfig(const std::string& path, const StreamConfig& config, std:
     if (!lines.empty() && !lines.back().empty()) lines.emplace_back();
     lines.emplace_back(std::string("[") + name + "]");
   };
-  if (!hasDisplay || (!hasMatchTablet && config.matchTabletMode)) {
+  if (!hasDisplay || (!hasMatchTablet && config.matchTabletMode) ||
+      (!hasMoveWindows && !config.moveWindowsOnStop)) {
     appendSection("display");
     if (!hasDisplay) lines.emplace_back("monitor_match = " + config.displayName);
     if (!hasMatchTablet && config.matchTabletMode)
       lines.emplace_back("match_tablet_mode = true");
+    if (!hasMoveWindows && !config.moveWindowsOnStop)
+      lines.emplace_back("move_windows_on_stop = false");
   }
   if (!hasPort || (!hasBind && config.bindAddress != "127.0.0.1")) {
     appendSection("net");
@@ -396,6 +407,14 @@ void HostControlState::setStreaming(bool streaming) noexcept {
 
 bool HostControlState::isStreaming() const noexcept {
   return streaming_.load(std::memory_order_acquire);
+}
+
+void HostControlState::setMoveWindowsOnStop(bool enabled) noexcept {
+  moveWindowsOnStop_.store(enabled, std::memory_order_release);
+}
+
+bool HostControlState::moveWindowsOnStop() const noexcept {
+  return moveWindowsOnStop_.load(std::memory_order_acquire);
 }
 
 void HostControlState::updateTelemetry(double fps, double bitrateKbps, double rttMs,

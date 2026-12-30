@@ -28,4 +28,8 @@ bool applyBestMode(const MonitorInfo& m, int desiredW, int desiredH, int desired
 
 // Checks whether `target` is separated by a gap from all other attached monitors.
 bool hasMonitorGap(const MonitorInfo& target, std::string& warning);
+
+// Moves visible (and minimized) application windows from `source` back to the primary monitor.
+// Returns the number of windows moved. Does nothing and returns 0 if `source` is primary.
+int moveWindowsToPrimary(const MonitorInfo& source);
 }  // namespace display

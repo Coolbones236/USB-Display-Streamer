@@ -8,6 +8,7 @@ struct Config {
   std::string monitorMatch = "Virtual Display Driver";
   bool applyMode = true;
   bool matchTabletMode = false;
+  bool moveWindowsOnStop = true;
   int displayHz = 60;
   int port = 27183;
   std::string bindAddress = "127.0.0.1";

@@ -19,6 +19,7 @@ struct StreamConfig {
   std::string encoder = "auto";
   bool audioEnabled = true;
   bool matchTabletMode = false;
+  bool moveWindowsOnStop = true;
 };
 
 // Reads the supported stream settings from config.ini. Unrecognized settings are ignored.
@@ -68,6 +69,9 @@ class HostControlState {
   void setStreaming(bool streaming) noexcept;
   bool isStreaming() const noexcept;
 
+  void setMoveWindowsOnStop(bool enabled) noexcept;
+  bool moveWindowsOnStop() const noexcept;
+
   void updateTelemetry(double fps, double bitrateKbps, double rttMs = 0.0,
                        uint64_t framesDropped = 0);
   StreamTelemetry telemetry() const;
@@ -79,6 +83,7 @@ class HostControlState {
   std::atomic<StreamCommand> command_{StreamCommand::None};
   std::atomic<bool> connected_{false};
   std::atomic<bool> streaming_{false};
+  std::atomic<bool> moveWindowsOnStop_{true};
   std::atomic<bool> idrRequested_{false};
   std::atomic<int> activePort_{27183};
 
