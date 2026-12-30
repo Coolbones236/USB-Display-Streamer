@@ -151,7 +151,16 @@ void AudioCapture::loop() {
               }
             }
           }
-          onAudio_(sampleRate, outChannels, pcm.data(), pcm.size());
+          bool hasSignal = false;
+          for (int16_t sample : pcm) {
+            if (sample > 1 || sample < -1) {
+              hasSignal = true;
+              break;
+            }
+          }
+          if (hasSignal) {
+            onAudio_(sampleRate, outChannels, pcm.data(), pcm.size());
+          }
         }
 
         capture->ReleaseBuffer(numFrames);

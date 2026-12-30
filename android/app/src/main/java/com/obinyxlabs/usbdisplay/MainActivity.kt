@@ -39,6 +39,26 @@ import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
+    companion object {
+        // Obinyx Labs - Obsidian & Amethyst Design System (60-30-10)
+        private const val COLOR_OBSIDIAN_PANEL = 0xEE141115.toInt()
+        private const val COLOR_OBSIDIAN_PILL = 0xF0141115.toInt()
+        private const val COLOR_ONYX_TRANSLUCENT = 0xEC25283D.toInt()
+        private const val COLOR_NIGHTSHADE = 0xFF2F1847.toInt()
+        private const val COLOR_NIGHTSHADE_TRANSLUCENT = 0xF02F1847.toInt()
+        private const val COLOR_AMETHYST = 0xFF744FC6.toInt()
+        private const val COLOR_AMETHYST_HOVER = 0xFF8A68D8.toInt()
+        private const val COLOR_AMETHYST_HIGHLIGHT = 0xFFC4B5FD.toInt()
+        private const val COLOR_BORDER_SUBTLE = 0xFF3E455C.toInt()
+        private const val COLOR_BORDER_DEPTH = 0xFF6846A2.toInt()
+        private const val COLOR_DIVIDER = 0xFF353952.toInt()
+        private const val COLOR_QUARTZ = 0xFFF4F5F7.toInt()
+        private const val COLOR_STATUS_GREEN = 0xFF4ADE80.toInt()
+        private const val COLOR_STATUS_AMBER = 0xFFF59E0B.toInt()
+        private const val COLOR_STATUS_RED = 0xFFF87171.toInt()
+        private const val COLOR_DANGER_BG = 0xFF34141D.toInt()
+    }
+
     private val ui = Handler(Looper.getMainLooper())
 
     private lateinit var root: FrameLayout
@@ -60,8 +80,16 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     private var orientationMode = 0  // 0 = Landscape, 1 = Auto, 2 = Portrait
     private lateinit var hudExpanded: LinearLayout
     private lateinit var hudCollapsed: Button
+    private lateinit var hudDot: TextView
     private lateinit var hudStatus: TextView
     private lateinit var inputForwardingButton: Button
+    private var lastOverlayBorderColor = 0
+    private var lastConnRunningVisual: Boolean? = null
+    private var lastKeepScreenOn: Boolean? = null
+    private var lastOverlayText = ""
+    private var lastHudText = ""
+    private var lastHudDotColor = 0
+    private var lastTouchLabel = ""
 
     @Volatile private var state = "Waiting for PC..."
     @Volatile private var rttMs = Double.NaN
@@ -88,7 +116,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Only hold FLAG_KEEP_SCREEN_ON while actively streaming (managed dynamically in updateKeepScreenOn).
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         if (android.os.Build.VERSION.SDK_INT >= 28) {
             window.attributes = window.attributes.apply {
@@ -102,20 +130,17 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         mouseCursor = MouseCursorView(this)
         root.addView(mouseCursor, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         overlay = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                setColor(0xB3000000.toInt())
-                cornerRadius = 12f * resources.displayMetrics.density
-            }
+            setTextColor(COLOR_QUARTZ)
+            background = makeCardBackground(COLOR_OBSIDIAN_PANEL, COLOR_BORDER_SUBTLE, 12f)
             typeface = Typeface.MONOSPACE
-            textSize = 12f
-            val padding = (10 * resources.displayMetrics.density).toInt()
-            setPadding(padding, padding / 2, padding, padding / 2)
+            textSize = 11.5f
+            elevation = dp(6f).toFloat()
+            setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
             isClickable = false
             isFocusable = false
             isFocusableInTouchMode = false
         }
-        val hudInset = (12 * resources.displayMetrics.density).toInt()
+        val hudInset = dp(12f)
         root.addView(overlay, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
             setMargins(hudInset, hudInset, hudInset, hudInset)
         })
@@ -224,6 +249,7 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     override fun onPause() {
         activityResumed = false
         super.onPause()
+        updateKeepScreenOn(false)
         ui.removeCallbacks(statsTick)
         ui.removeCallbacks(hudAutoCollapse)
         releaseModifiers()
@@ -378,10 +404,21 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     override fun onDisconnected() {
         audioPlayer.reset()
         ui.post {
+            updateKeepScreenOn(false)
             releaseModifiers()
             input.releaseTrackpadDrag()
             mouseCursor.clear()
             overlay.visibility = View.VISIBLE
+        }
+    }
+
+    private fun updateKeepScreenOn(keepOn: Boolean) {
+        if (lastKeepScreenOn == keepOn) return
+        lastKeepScreenOn = keepOn
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -421,30 +458,117 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 lastStallRequest = nowNs
                 conn.requestIdr()
             }
-            overlay.visibility = if (statsVisible || !connected) View.VISIBLE else View.GONE
-            overlay.text = buildString {
-                if (connected) {
-                    val c = cfg
-                    append("${c?.width ?: "--"}x${c?.height ?: "--"} ${if (c?.hevc == true) "HEVC" else "H.264"}")
-                    append("\n%.1f FPS  %.1f Mbps  dec %.1f ms  RTT ".format(fps, mbps, decoder.decodeMs))
-                    append(if (rttMs.isFinite()) "%.1f ms".format(rttMs) else "--")
-                } else append(state)
+            updateKeepScreenOn(connected)
+            val showOverlay = statsVisible || !connected
+            val desiredVisibility = if (showOverlay) View.VISIBLE else View.GONE
+            if (overlay.visibility != desiredVisibility) {
+                overlay.visibility = desiredVisibility
             }
-            modeButton.text = "Mode: ${input.mode.name.lowercase().replaceFirstChar { it.uppercase() }}"
-            audioButton.text = if (audioPlayer.muted) "Audio: OFF" else "Audio: ON"
-            connectionButton.text = if (conn.isRunning) "Disconnect" else "Connect"
+            if (showOverlay) {
+                val rejected = state.startsWith("Rejected:") || state.startsWith("ERR_")
+                val desiredBorder = when {
+                    connected -> COLOR_BORDER_DEPTH
+                    rejected -> COLOR_STATUS_RED
+                    else -> COLOR_STATUS_AMBER
+                }
+                if (desiredBorder != lastOverlayBorderColor) {
+                    lastOverlayBorderColor = desiredBorder
+                    overlay.background = makeCardBackground(COLOR_OBSIDIAN_PANEL, desiredBorder, 12f)
+                }
+                val nextOverlayText = buildString {
+                    if (connected) {
+                        val c = cfg
+                        append("${c?.width ?: "--"}x${c?.height ?: "--"} ${if (c?.hevc == true) "HEVC" else "H.264"}")
+                        append("\n%.1f FPS  %.1f Mbps  dec %.1f ms  RTT ".format(fps, mbps, decoder.decodeMs))
+                        append(if (rttMs.isFinite()) "%.1f ms".format(rttMs) else "--")
+                    } else append(state)
+                }
+                if (nextOverlayText != lastOverlayText) {
+                    lastOverlayText = nextOverlayText
+                    overlay.text = nextOverlayText
+                }
+            }
+            if (controls.visibility == View.VISIBLE) {
+                val nextMode = "Mode: ${input.mode.name.lowercase().replaceFirstChar { it.uppercase() }}"
+                if (modeButton.text != nextMode) modeButton.text = nextMode
+                val nextAudio = if (audioPlayer.muted) "Audio: OFF" else "Audio: ON"
+                if (audioButton.text != nextAudio) audioButton.text = nextAudio
+                val runningNow = conn.isRunning
+                val nextConnText = if (runningNow) "Disconnect" else "Connect"
+                if (connectionButton.text != nextConnText) connectionButton.text = nextConnText
+                if (lastConnRunningVisual != runningNow) {
+                    lastConnRunningVisual = runningNow
+                    connectionButton.background = if (runningNow) {
+                        makeCardBackground(COLOR_DANGER_BG, COLOR_STATUS_RED, 10f)
+                    } else {
+                        makeGradientBackground(COLOR_AMETHYST, COLOR_NIGHTSHADE, COLOR_AMETHYST_HOVER, 10f)
+                    }
+                    connectionButton.setTextColor(
+                        if (runningNow) COLOR_STATUS_RED else COLOR_QUARTZ
+                    )
+                }
+            }
             updateHud(fps)
-            ui.postDelayed(this, 250)
+            // Poll at 1 Hz when telemetry & expanded HUD are hidden to avoid idle GPU redraws.
+            val activeUi = statsVisible || (::hudExpanded.isInitialized && hudExpanded.visibility == View.VISIBLE)
+            ui.postDelayed(this, if (activeUi) 500L else 1000L)
         }
     }
 
+    private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun makeCardBackground(fillColor: Int, strokeColor: Int, cornerDp: Float, strokeDp: Float = 1f): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fillColor)
+            cornerRadius = cornerDp * resources.displayMetrics.density
+            setStroke(dp(strokeDp).coerceAtLeast(1), strokeColor)
+        }
+
+    private fun makeGradientBackground(
+        startColor: Int,
+        endColor: Int,
+        strokeColor: Int,
+        cornerDp: Float,
+        strokeDp: Float = 1f
+    ): GradientDrawable =
+        GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(startColor, endColor)).apply {
+            cornerRadius = cornerDp * resources.displayMetrics.density
+            setStroke(dp(strokeDp).coerceAtLeast(1), strokeColor)
+        }
+
     private fun buildControls() {
+        val gap = dp(6f)
         controls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(8, 8, 8, 8)
-            setBackgroundColor(0xCC202020.toInt())
+            setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
+            background = makeGradientBackground(
+                COLOR_ONYX_TRANSLUCENT,
+                COLOR_NIGHTSHADE_TRANSLUCENT,
+                COLOR_BORDER_DEPTH,
+                16f
+            )
+            elevation = dp(12f).toFloat()
             visibility = View.GONE
         }
+
+        val drawerHeader = TextView(this).apply {
+            text = "OBINYX LABS // USB DISPLAY"
+            textSize = 10f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(COLOR_AMETHYST_HOVER)
+            setPadding(dp(2f), 0, dp(2f), dp(8f))
+        }
+        controls.addView(drawerHeader)
+
+        fun addGridRow(left: View, right: View) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            row.addView(left, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = gap })
+            row.addView(right, LinearLayout.LayoutParams(0, -2, 1f))
+            controls.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = gap })
+        }
+
         modeButton = button("Mode: Touch") {
             input.mode = when (input.mode) {
                 InputMode.TOUCH -> InputMode.TRACKPAD
@@ -452,41 +576,61 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 InputMode.STYLUS -> InputMode.TOUCH
             }
         }
-        controls.addView(modeButton)
         audioButton = button("Audio: ON") {
             audioPlayer.muted = !audioPlayer.muted
             audioButton.text = if (audioPlayer.muted) "Audio: OFF" else "Audio: ON"
         }
-        controls.addView(audioButton)
         orientationButton = button("Rotate: Landscape") {
             applyOrientationMode((orientationMode + 1) % 3, save = true)
         }
-        controls.addView(orientationButton)
-        hostButton = button("Host: USB (127.0.0.1)") { showHostDialog() }
+        hostButton = button("Host: USB (:27183)") { showHostDialog() }
         updateHostButtonLabel()
-        controls.addView(hostButton)
-        controls.addView(button("Keyboard") { toggleKeyboard() })
-        controls.addView(button("Telemetry") { statsVisible = !statsVisible })
-        val keys = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf(
-            "Esc" to KeyEvent.KEYCODE_ESCAPE, "Tab" to KeyEvent.KEYCODE_TAB,
-            "Ctrl" to KeyEvent.KEYCODE_CTRL_LEFT, "Alt" to KeyEvent.KEYCODE_ALT_LEFT,
-            "Win" to KeyEvent.KEYCODE_META_LEFT, "Del" to KeyEvent.KEYCODE_FORWARD_DEL,
-        ).forEach { (label, key) ->
-            val btn = button(label) { sendShortcut(key) }
-            when (key) {
-                KeyEvent.KEYCODE_CTRL_LEFT -> modifierButtons[0x11] = btn
-                KeyEvent.KEYCODE_ALT_LEFT -> modifierButtons[0x12] = btn
-                KeyEvent.KEYCODE_META_LEFT -> modifierButtons[0x5B] = btn
+        val keyboardButton = button("Keyboard") { toggleKeyboard() }
+        val telemetryButton = button("Telemetry") { statsVisible = !statsVisible }
+
+        addGridRow(modeButton, audioButton)
+        addGridRow(orientationButton, hostButton)
+        addGridRow(keyboardButton, telemetryButton)
+
+        // Subtle divider before shortcut keycaps
+        controls.addView(View(this).apply {
+            setBackgroundColor(COLOR_DIVIDER)
+        }, LinearLayout.LayoutParams(-1, dp(1f).coerceAtLeast(1)).apply {
+            topMargin = dp(2f)
+            bottomMargin = dp(8f)
+        })
+
+        fun addKeyRow(items: List<Pair<String, Int>>) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            items.forEachIndexed { idx, (label, key) ->
+                val btn = keyButton(label) { sendShortcut(key) }
+                when (key) {
+                    KeyEvent.KEYCODE_CTRL_LEFT -> modifierButtons[0x11] = btn
+                    KeyEvent.KEYCODE_ALT_LEFT -> modifierButtons[0x12] = btn
+                    KeyEvent.KEYCODE_META_LEFT -> modifierButtons[0x5B] = btn
+                }
+                row.addView(btn, LinearLayout.LayoutParams(0, dp(34f), 1f).apply {
+                    if (idx < items.lastIndex) marginEnd = dp(4f)
+                })
             }
-            keys.addView(btn)
+            controls.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(5f) })
         }
+
+        addKeyRow(
+            listOf(
+                "Esc" to KeyEvent.KEYCODE_ESCAPE, "Tab" to KeyEvent.KEYCODE_TAB,
+                "Ctrl" to KeyEvent.KEYCODE_CTRL_LEFT, "Alt" to KeyEvent.KEYCODE_ALT_LEFT,
+                "Win" to KeyEvent.KEYCODE_META_LEFT, "Del" to KeyEvent.KEYCODE_FORWARD_DEL,
+            )
+        )
+        addKeyRow(
+            listOf(
+                "←" to KeyEvent.KEYCODE_DPAD_LEFT, "↑" to KeyEvent.KEYCODE_DPAD_UP,
+                "↓" to KeyEvent.KEYCODE_DPAD_DOWN, "→" to KeyEvent.KEYCODE_DPAD_RIGHT,
+            )
+        )
         updateModifierHighlights()
-        listOf(
-            "←" to KeyEvent.KEYCODE_DPAD_LEFT, "↑" to KeyEvent.KEYCODE_DPAD_UP,
-            "↓" to KeyEvent.KEYCODE_DPAD_DOWN, "→" to KeyEvent.KEYCODE_DPAD_RIGHT,
-        ).forEach { (label, key) -> keys.addView(button(label) { sendShortcut(key) }) }
-        controls.addView(keys)
+
         connectionButton = button("Connect") {
             if (conn.isRunning) {
                 releaseModifiers()
@@ -504,15 +648,45 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
                 }
             }
         }
-        controls.addView(connectionButton)
+        controls.addView(connectionButton, LinearLayout.LayoutParams(-1, dp(38f)).apply {
+            topMargin = dp(4f)
+        })
 
-        pill = button("USB") { controls.visibility = if (controls.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+        pill = Button(this).apply {
+            text = "USB"
+            textSize = 12f
+            isAllCaps = false
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(COLOR_QUARTZ)
+            background = makeGradientBackground(
+                COLOR_ONYX_TRANSLUCENT,
+                COLOR_NIGHTSHADE_TRANSLUCENT,
+                COLOR_AMETHYST,
+                20f,
+                1.5f
+            )
+            elevation = dp(10f).toFloat()
+            minWidth = dp(58f)
+            minHeight = dp(38f)
+            setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
+            setOnClickListener {
+                val show = controls.visibility != View.VISIBLE
+                controls.visibility = if (show) View.VISIBLE else View.GONE
+                if (show) {
+                    val runningNow = conn.isRunning
+                    connectionButton.text = if (runningNow) "Disconnect" else "Connect"
+                    lastConnRunningVisual = null
+                    ui.removeCallbacks(statsTick)
+                    ui.post(statsTick)
+                }
+            }
+        }
         val pillParams = FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
-            setMargins(16, 16, 16, 16)
+            setMargins(dp(14f), dp(14f), dp(14f), dp(14f))
         }
         root.addView(pill, pillParams)
-        root.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
-            setMargins(16, 16, 16, 64)
+        root.addView(controls, FrameLayout.LayoutParams(dp(336f), -2, Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(dp(14f), dp(14f), dp(14f), dp(62f))
         })
         var downRawX = 0f
         var downRawY = 0f
@@ -579,8 +753,15 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         val prefs = getSharedPreferences("usb_display", Context.MODE_PRIVATE)
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val pad = (16 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad / 2, pad, 0)
+            val pad = dp(18f)
+            setPadding(pad, dp(10f), pad, dp(4f))
+        }
+        fun fieldLabel(text: String) = TextView(this).apply {
+            this.text = text
+            textSize = 10.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(COLOR_AMETHYST_HOVER)
+            setPadding(0, dp(8f), 0, dp(2f))
         }
         val hostInput = EditText(this).apply {
             hint = "127.0.0.1 (USB) or PC LAN IP"
@@ -588,26 +769,30 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
             setSingleLine(true)
         }
         val portInput = EditText(this).apply {
-            hint = "Port (27183)"
+            hint = "27183"
             setText(conn.currentPort.toString())
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setSingleLine(true)
         }
         val savedToken = prefs.getString("pairing_token", "") ?: ""
         val tokenInput = EditText(this).apply {
-            hint = "32-hex pairing token"
+            hint = "32-hex token (Copy Pairing Token on PC)"
             setText(savedToken)
             typeface = Typeface.MONOSPACE
+            textSize = 13f
             setSingleLine(true)
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
                 android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
                 android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
         }
+        container.addView(fieldLabel("PC HOST ADDRESS"))
         container.addView(hostInput)
+        container.addView(fieldLabel("TCP PORT"))
         container.addView(portInput)
+        container.addView(fieldLabel("PAIRING TOKEN (32 HEX)"))
         container.addView(tokenInput)
 
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("PC Connection Target")
             .setView(container)
             .setPositiveButton("Connect") { _, _ ->
@@ -652,42 +837,60 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     }
 
     private fun buildHud() {
-        val padding = (8 * resources.displayMetrics.density).toInt()
-        val pillBackground = GradientDrawable().apply {
-            setColor(0xD91B1E24.toInt())
-            cornerRadius = 24 * resources.displayMetrics.density
-        }
         hudExpanded = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = pillBackground
-            setPadding(padding, 0, padding / 2, 0)
+            background = makeGradientBackground(
+                COLOR_ONYX_TRANSLUCENT,
+                COLOR_NIGHTSHADE_TRANSLUCENT,
+                COLOR_BORDER_DEPTH,
+                22f
+            )
+            elevation = dp(8f).toFloat()
+            setPadding(dp(12f), dp(4f), dp(6f), dp(4f))
         }
+        hudDot = TextView(this).apply {
+            text = "●"
+            textSize = 11f
+            setTextColor(COLOR_STATUS_AMBER)
+            setPadding(0, 0, dp(6f), 0)
+        }
+        hudExpanded.addView(hudDot)
         hudStatus = TextView(this).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(COLOR_QUARTZ)
             textSize = 12f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             maxLines = 1
-            minWidth = (150 * resources.displayMetrics.density).toInt()
-            setPadding(padding, padding, padding, padding)
+            setPadding(0, dp(6f), dp(10f), dp(6f))
         }
         hudExpanded.addView(hudStatus)
-        inputForwardingButton = hudButton("Touch/stylus: ON") {
+        inputForwardingButton = hudButton("Touch: ON") {
             input.forwardingEnabled = !input.forwardingEnabled
             updateHud(0.0)
         }
-        hudExpanded.addView(inputForwardingButton)
-        hudExpanded.addView(hudButton("Reconnect") { reconnect() })
-        hudExpanded.addView(hudButton("−") { setHudExpanded(false) })
+        hudExpanded.addView(inputForwardingButton, LinearLayout.LayoutParams(-2, dp(32f)).apply {
+            marginEnd = dp(4f)
+        })
+        hudExpanded.addView(hudButton("Reconnect") { reconnect() }, LinearLayout.LayoutParams(-2, dp(32f)).apply {
+            marginEnd = dp(4f)
+        })
+        hudExpanded.addView(hudButton("−") { setHudExpanded(false) }, LinearLayout.LayoutParams(dp(32f), dp(32f)))
         root.addView(hudExpanded, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            val inset = (12 * resources.displayMetrics.density).toInt()
+            val inset = dp(12f)
             setMargins(inset, inset, inset, inset)
         })
-        hudCollapsed = hudButton("●") { setHudExpanded(true) }.apply {
-            background = pillBackground
-            alpha = 0.65f
+        hudCollapsed = Button(this).apply {
+            text = "●"
+            textSize = 13f
+            isAllCaps = false
+            background = makeCardBackground(COLOR_OBSIDIAN_PILL, COLOR_BORDER_DEPTH, 18f)
+            elevation = dp(6f).toFloat()
+            alpha = 0.84f
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { setHudExpanded(true) }
         }
-        root.addView(hudCollapsed, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            val inset = (12 * resources.displayMetrics.density).toInt()
+        root.addView(hudCollapsed, FrameLayout.LayoutParams(dp(36f), dp(36f), Gravity.TOP or Gravity.START).apply {
+            val inset = dp(12f)
             setMargins(inset, inset, inset, inset)
         })
         setHudExpanded(true)
@@ -697,9 +900,15 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         Button(this).apply {
             text = label
             textSize = 11f
-            minHeight = (40 * resources.displayMetrics.density).toInt()
-            setPadding(8, 2, 8, 2)
-            setTextColor(Color.WHITE)
+            isAllCaps = false
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(COLOR_QUARTZ)
+            background = makeCardBackground(COLOR_OBSIDIAN_PILL, COLOR_BORDER_SUBTLE, 14f)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(10f), 0, dp(10f), 0)
             setOnClickListener {
                 onClick()
                 noteHudActivity()
@@ -729,26 +938,35 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         val connected = state == "Connected"
         val rejected = state.startsWith("Rejected:") || state.startsWith("ERR_")
         val config = cfg
-        hudStatus.text = when {
-            connected && config != null ->
-                "Streaming ${config.width}x${config.height} @ %.0f FPS".format(fps)
-            connected -> "Streaming"
-            !conn.isRunning || state == "Disconnected" -> "Disconnected"
-            rejected -> state.substringBefore(" —").take(52)
-            else -> "Connecting"
-        }
-        inputForwardingButton.text = if (input.forwardingEnabled) {
-            "Touch/stylus: ON"
-        } else {
-            "Touch/stylus: OFF"
-        }
-        hudCollapsed.setTextColor(
-            when {
-                connected -> 0xFF3DD68C.toInt()
-                rejected || !conn.isRunning || state == "Disconnected" -> 0xFFFF5C6C.toInt()
-                else -> 0xFFF5B342.toInt()
+        if (hudExpanded.visibility == View.VISIBLE) {
+            val nextHudText = when {
+                connected && config != null ->
+                    "Streaming ${config.width}x${config.height} @ %.0f FPS".format(fps)
+                connected -> "Streaming"
+                !conn.isRunning || state == "Disconnected" -> "Disconnected"
+                rejected -> state.substringBefore(" —").take(52)
+                else -> "Connecting"
             }
-        )
+            if (nextHudText != lastHudText) {
+                lastHudText = nextHudText
+                hudStatus.text = nextHudText
+            }
+            val nextTouch = if (input.forwardingEnabled) "Touch: ON" else "Touch: OFF"
+            if (nextTouch != lastTouchLabel) {
+                lastTouchLabel = nextTouch
+                inputForwardingButton.text = nextTouch
+            }
+        }
+        val dotColor = when {
+            connected -> COLOR_STATUS_GREEN
+            rejected || !conn.isRunning || state == "Disconnected" -> COLOR_STATUS_RED
+            else -> COLOR_STATUS_AMBER
+        }
+        if (dotColor != lastHudDotColor) {
+            lastHudDotColor = dotColor
+            hudCollapsed.setTextColor(dotColor)
+            if (::hudDot.isInitialized) hudDot.setTextColor(dotColor)
+        }
     }
 
     private fun reconnect() {
@@ -783,7 +1001,29 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
         Button(this).apply {
             text = label
             textSize = 12f
-            setPadding(6, 2, 6, 2)
+            isAllCaps = false
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(COLOR_QUARTZ)
+            background = makeCardBackground(COLOR_OBSIDIAN_PILL, COLOR_BORDER_SUBTLE, 10f)
+            minHeight = dp(36f)
+            minimumHeight = dp(36f)
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            setOnClickListener { onClick() }
+        }
+
+    private fun keyButton(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            textSize = 11.5f
+            isAllCaps = false
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(COLOR_QUARTZ)
+            background = makeCardBackground(COLOR_OBSIDIAN_PILL, COLOR_BORDER_SUBTLE, 8f)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(2f), 0, dp(2f), 0)
             setOnClickListener { onClick() }
         }
 
@@ -815,14 +1055,14 @@ class MainActivity : Activity(), Connection.Listener, SurfaceHolder.Callback {
     }
 
     private fun updateModifierHighlights() {
-        val density = resources.displayMetrics.density
         modifierButtons.forEach { (vk, btn) ->
             val held = vk in heldModifiers
-            btn.background = GradientDrawable().apply {
-                setColor(if (held) 0xFF2D7FF9.toInt() else 0xFF3A3D45.toInt())
-                cornerRadius = 6f * density
+            btn.background = if (held) {
+                makeCardBackground(COLOR_AMETHYST, COLOR_AMETHYST_HIGHLIGHT, 8f)
+            } else {
+                makeCardBackground(COLOR_OBSIDIAN_PILL, COLOR_BORDER_SUBTLE, 8f)
             }
-            btn.setTextColor(Color.WHITE)
+            btn.setTextColor(COLOR_QUARTZ)
         }
     }
 

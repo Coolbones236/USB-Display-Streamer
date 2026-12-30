@@ -1,4 +1,5 @@
 param(
+  [string]$Executable = "",
   [string]$Config = "",
   [string]$Serial = "",
   [int]$Port = 0,
@@ -11,7 +12,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
 
 $releaseRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$streamerPath = Resolve-StreamerExecutable -RootPath $releaseRoot
+$streamerPath = Resolve-StreamerExecutable -RootPath $releaseRoot -Executable $Executable
 
 if (-not $Config) { $Config = Join-Path $releaseRoot "config.ini" }
 if (-not [IO.Path]::IsPathRooted($Config)) { $Config = Join-Path $releaseRoot $Config }

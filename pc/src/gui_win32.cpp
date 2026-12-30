@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -61,14 +62,42 @@ constexpr int kMatchTabletId = 1018;
 constexpr int kDisplaySettingsId = 1019;
 constexpr int kCopyTokenId = 1020;
 constexpr int kAutoStartId = 1021;
+constexpr int kClearLogId = 1022;
 
 constexpr UINT kTrayShowId = 2001;
 constexpr UINT kTrayStartId = 2002;
 constexpr UINT kTrayStopId = 2003;
 constexpr UINT kTrayExitId = 2004;
 
-constexpr int kBaseClientWidth = 640;
-constexpr int kBaseClientHeight = 655;
+constexpr int kBaseClientWidth = 668;
+constexpr int kBaseClientHeight = 740;
+
+// OBINYX LABS - OBSIDIAN & AMETHYST DESIGN SYSTEM (60-30-10)
+constexpr COLORREF kBgColor = RGB(20, 17, 21);             // #141115 Obsidian Void (60%)
+constexpr COLORREF kCardColor = RGB(37, 40, 61);           // #25283D Onyx Slate (30%)
+constexpr COLORREF kNightshadeColor = RGB(47, 24, 71);     // #2F1847 Nightshade (30% depth)
+constexpr COLORREF kCardBorderColor = RGB(58, 66, 86);     // Mist Steel ~22% over Onyx
+constexpr COLORREF kDepthBorderColor = RGB(104, 70, 162);  // Amethyst ~40% border
+constexpr COLORREF kInputBgColor = RGB(20, 17, 21);        // #141115 Obsidian input
+constexpr COLORREF kInputBorderColor = RGB(74, 86, 100);   // Mist Steel ~35%
+constexpr COLORREF kTextPrimary = RGB(244, 245, 247);      // #F4F5F7 Quartz White
+constexpr COLORREF kTextMuted = RGB(125, 152, 161);        // #7D98A1 Mist Steel
+constexpr COLORREF kAccentAmethyst = RGB(116, 79, 198);    // #744FC6 Amethyst Spark (10%)
+constexpr COLORREF kAccentHover = RGB(138, 104, 216);      // #8A68D8 Amethyst Hover / Overline
+constexpr COLORREF kAccentDark = RGB(91, 59, 166);         // #5B3BA6 Amethyst Pressed
+constexpr COLORREF kAccentHighlight = RGB(196, 181, 253);  // #C4B5FD Soft Amethyst Highlight
+constexpr COLORREF kBtnSecondaryBg = RGB(20, 17, 21);      // #141115 Obsidian button
+constexpr COLORREF kBtnSecondaryHover = RGB(45, 31, 68);   // Amethyst 18% tint on Obsidian
+constexpr COLORREF kBtnSecondaryPressed = RGB(47, 24, 71); // #2F1847 Nightshade
+constexpr COLORREF kBtnSecondaryBorder = RGB(82, 96, 112); // Mist Steel ~45%
+constexpr COLORREF kBtnDisabledBg = RGB(28, 26, 36);
+constexpr COLORREF kBtnDisabledText = RGB(96, 108, 120);
+constexpr COLORREF kDangerBg = RGB(52, 20, 29);
+constexpr COLORREF kDangerHover = RGB(74, 24, 36);
+constexpr COLORREF kDangerPressed = RGB(96, 28, 42);
+constexpr COLORREF kStatusGreen = RGB(74, 222, 128);       // #4ADE80 Success
+constexpr COLORREF kStatusAmber = RGB(245, 158, 11);       // #F59E0B Warning
+constexpr COLORREF kStatusRed = RGB(248, 113, 113);        // #F87171 Error / Stop
 constexpr wchar_t kRunRegKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunRegValue[] = L"USBDisplayStreamer";
 std::mutex configFileMutex;
@@ -98,8 +127,23 @@ struct WindowData {
   std::atomic<bool>* processRunning = nullptr;
   UINT dpi = 96;
   HFONT font = nullptr;
+  HFONT boldFont = nullptr;
+  HFONT titleFont = nullptr;
+  HFONT heroMetricFont = nullptr;
+  HFONT overlineFont = nullptr;
+  HFONT monoFont = nullptr;
+  HFONT monoBoldFont = nullptr;
+  HBRUSH bgBrush = nullptr;
+  HBRUSH cardBrush = nullptr;
+  HBRUSH inputBrush = nullptr;
   HICON appIcon = nullptr;
   bool trayAdded = false;
+  HWND hoveredButton = nullptr;
+  std::wstring heroPrimaryText = L"READY";
+  std::wstring heroSpecText = L"Auto encoder  \u2022  USB / LAN";
+  std::wstring heroRttText = L"RTT -- ms  |  0 dropped";
+  std::wstring heroLanText;
+  int heroStatusKind = -1;  // 0=stopped, 1=waiting, 2=connected
   HWND display = nullptr;
   HWND refreshDisplays = nullptr;
   HWND width = nullptr;
@@ -120,16 +164,11 @@ struct WindowData {
   HWND viewer = nullptr;
   HWND displaySettings = nullptr;
   HWND copyToken = nullptr;
+  HWND clearLog = nullptr;
   HWND hideTray = nullptr;
   HWND status = nullptr;
-  HWND connection = nullptr;
-  HWND lanInfo = nullptr;
-  HWND encoderValue = nullptr;
-  HWND fpsValue = nullptr;
-  HWND bitrateValue = nullptr;
-  HWND rttValue = nullptr;
-  HWND droppedValue = nullptr;
   std::vector<HWND> allControls;
+  std::vector<HWND> mutedLabels;
   std::deque<std::wstring> logLines;
   bool adbRunning = false;
   bool viewerRunning = false;
@@ -137,14 +176,248 @@ struct WindowData {
       std::make_shared<ScriptResultQueue>();
 };
 
+constexpr wchar_t kOrigButtonProcProp[] = L"ObinyxOrigBtnProc";
+constexpr wchar_t kWindowDataProp[] = L"ObinyxWinData";
+
+LRESULT CALLBACK hoverButtonProc(HWND button, UINT msg, WPARAM wParam, LPARAM lParam) {
+  auto origProc = reinterpret_cast<WNDPROC>(GetPropW(button, kOrigButtonProcProp));
+  auto* data = reinterpret_cast<WindowData*>(GetPropW(button, kWindowDataProp));
+  if (msg == WM_MOUSEMOVE && data && data->hoveredButton != button) {
+    data->hoveredButton = button;
+    TRACKMOUSEEVENT tme{};
+    tme.cbSize = sizeof(tme);
+    tme.dwFlags = TME_LEAVE;
+    tme.hwndTrack = button;
+    TrackMouseEvent(&tme);
+    InvalidateRect(button, nullptr, FALSE);
+  } else if (msg == WM_MOUSELEAVE && data && data->hoveredButton == button) {
+    data->hoveredButton = nullptr;
+    InvalidateRect(button, nullptr, FALSE);
+  } else if (msg == WM_NCDESTROY) {
+    RemovePropW(button, kOrigButtonProcProp);
+    RemovePropW(button, kWindowDataProp);
+  }
+  return origProc ? CallWindowProcW(origProc, button, msg, wParam, lParam)
+                  : DefWindowProcW(button, msg, wParam, lParam);
+}
+
+struct Surface32 {
+  int w = 0;
+  int h = 0;
+  HDC dc = nullptr;
+  HBITMAP bmp = nullptr;
+  HGDIOBJ oldBmp = nullptr;
+  uint32_t* px = nullptr;
+
+  bool create(HDC refDc, int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    w = width;
+    h = height;
+    dc = CreateCompatibleDC(refDc);
+    if (!dc) return false;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    bmp = CreateDIBSection(refDc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) {
+      destroy();
+      return false;
+    }
+    px = static_cast<uint32_t*>(bits);
+    oldBmp = SelectObject(dc, bmp);
+    return true;
+  }
+
+  void destroy() {
+    if (dc && oldBmp) SelectObject(dc, oldBmp);
+    if (bmp) DeleteObject(bmp);
+    if (dc) DeleteDC(dc);
+    dc = nullptr;
+    bmp = nullptr;
+    oldBmp = nullptr;
+    px = nullptr;
+    w = h = 0;
+  }
+
+  ~Surface32() { destroy(); }
+
+  static COLORREF lerpColor(COLORREF a, COLORREF b, float t) {
+    t = std::clamp(t, 0.f, 1.f);
+    const int r = static_cast<int>(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t + 0.5f);
+    const int g = static_cast<int>(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t + 0.5f);
+    const int bl = static_cast<int>(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t + 0.5f);
+    return RGB(r, g, bl);
+  }
+
+  void clear(COLORREF c) {
+    const uint32_t val =
+        0xFF000000u | (static_cast<uint32_t>(GetRValue(c)) << 16) |
+        (static_cast<uint32_t>(GetGValue(c)) << 8) | static_cast<uint32_t>(GetBValue(c));
+    std::fill_n(px, static_cast<std::size_t>(w) * static_cast<std::size_t>(h), val);
+  }
+
+  void blendPixel(int x, int y, COLORREF c, float a) {
+    if (x < 0 || x >= w || y < 0 || y >= h || a <= 0.f) return;
+    if (a > 1.f) a = 1.f;
+    uint32_t& dst = px[y * w + x];
+    const float inv = 1.f - a;
+    const int dr = static_cast<int>((dst >> 16) & 0xFF);
+    const int dg = static_cast<int>((dst >> 8) & 0xFF);
+    const int db = static_cast<int>(dst & 0xFF);
+    const int r = static_cast<int>(GetRValue(c) * a + dr * inv + 0.5f);
+    const int g = static_cast<int>(GetGValue(c) * a + dg * inv + 0.5f);
+    const int b = static_cast<int>(GetBValue(c) * a + db * inv + 0.5f);
+    dst = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
+          (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+  }
+
+  void fillRoundedRect(float x, float y, float rw, float rh, float radius,
+                       COLORREF c0, COLORREF c1, bool diagonal,
+                       COLORREF borderRgb, float borderAlpha = 1.f, float borderWidth = 1.f) {
+    const float r = std::min(radius, std::min(rw, rh) * 0.5f);
+    const float cx = x + rw * 0.5f;
+    const float cy = y + rh * 0.5f;
+    const float bx = rw * 0.5f - r;
+    const float by = rh * 0.5f - r;
+    const int x0 = std::max(0, static_cast<int>(std::floor(x)) - 1);
+    const int y0 = std::max(0, static_cast<int>(std::floor(y)) - 1);
+    const int x1 = std::min(w - 1, static_cast<int>(std::ceil(x + rw)) + 1);
+    const int y1 = std::min(h - 1, static_cast<int>(std::ceil(y + rh)) + 1);
+
+    for (int py = y0; py <= y1; ++py) {
+      const float dy = std::abs((py + 0.5f) - cy) - by;
+      const float ny = (py + 0.5f - y) / std::max(1.f, rh);
+      for (int pxPos = x0; pxPos <= x1; ++pxPos) {
+        const float dx = std::abs((pxPos + 0.5f) - cx) - bx;
+        const float ox = std::max(dx, 0.f);
+        const float oy = std::max(dy, 0.f);
+        const float dist = std::sqrt(ox * ox + oy * oy) + std::min(std::max(dx, dy), 0.f) - r;
+        const float fillA = std::clamp(0.5f - dist, 0.f, 1.f);
+        if (fillA > 0.f) {
+          COLORREF fill = c0;
+          if (c0 != c1) {
+            const float nx = (pxPos + 0.5f - x) / std::max(1.f, rw);
+            fill = lerpColor(c0, c1, diagonal ? (nx + ny) * 0.5f : ny);
+          }
+          blendPixel(pxPos, py, fill, fillA);
+        }
+        if (borderAlpha > 0.f && borderWidth > 0.f) {
+          const float ring = std::clamp(0.5f - std::abs(dist + borderWidth * 0.5f) +
+                                            (borderWidth - 1.f) * 0.5f,
+                                        0.f, 1.f);
+          if (ring > 0.f) blendPixel(pxPos, py, borderRgb, ring * borderAlpha);
+        }
+      }
+    }
+  }
+
+  void fillCircle(float cx, float cy, float radius, COLORREF c, float alpha = 1.f) {
+    const int x0 = std::max(0, static_cast<int>(std::floor(cx - radius - 1.f)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(cy - radius - 1.f)));
+    const int x1 = std::min(w - 1, static_cast<int>(std::ceil(cx + radius + 1.f)));
+    const int y1 = std::min(h - 1, static_cast<int>(std::ceil(cy + radius + 1.f)));
+    for (int py = y0; py <= y1; ++py) {
+      for (int pxPos = x0; pxPos <= x1; ++pxPos) {
+        const float dx = (pxPos + 0.5f) - cx;
+        const float dy = (py + 0.5f) - cy;
+        const float d = std::sqrt(dx * dx + dy * dy) - radius;
+        const float a = std::clamp(0.5f - d, 0.f, 1.f) * alpha;
+        if (a > 0.f) blendPixel(pxPos, py, c, a);
+      }
+    }
+  }
+
+  void drawLineAA(float x0, float y0, float x1, float y1, float thickness,
+                  COLORREF c0, COLORREF c1) {
+    const float lx = x1 - x0;
+    const float ly = y1 - y0;
+    const float lenSq = std::max(1e-4f, lx * lx + ly * ly);
+    const float halfW = thickness * 0.5f;
+    const int minX = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - halfW - 1.f)));
+    const int maxX = std::min(w - 1, static_cast<int>(std::ceil(std::max(x0, x1) + halfW + 1.f)));
+    const int minY = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - halfW - 1.f)));
+    const int maxY = std::min(h - 1, static_cast<int>(std::ceil(std::max(y0, y1) + halfW + 1.f)));
+    for (int py = minY; py <= maxY; ++py) {
+      for (int pxPos = minX; pxPos <= maxX; ++pxPos) {
+        const float t = std::clamp(((pxPos + 0.5f - x0) * lx + (py + 0.5f - y0) * ly) / lenSq,
+                                   0.f, 1.f);
+        const float nx = x0 + t * lx;
+        const float ny = y0 + t * ly;
+        const float dx = (pxPos + 0.5f) - nx;
+        const float dy = (py + 0.5f) - ny;
+        const float d = std::sqrt(dx * dx + dy * dy) - halfW;
+        const float a = std::clamp(0.5f - d, 0.f, 1.f);
+        if (a > 0.f) blendPixel(pxPos, py, lerpColor(c0, c1, t), a);
+      }
+    }
+  }
+};
+
+// Renders the Obinyx Labs geometric Obsidian & Amethyst crest badge.
+void drawObinyxCrest(Surface32& s, float x, float y, float size) {
+  s.fillRoundedRect(x, y, size, size, size * 0.26f, kCardColor, kNightshadeColor, true,
+                    kAccentHover, 0.95f, 1.2f);
+  // Subtle geometric dual-screen / hexagonal prism silhouette inside the crest
+  const float pad = size * 0.20f;
+  const float inner = size - pad * 2.f;
+  s.fillRoundedRect(x + pad, y + pad + inner * 0.12f, inner * 0.68f, inner * 0.58f,
+                    size * 0.08f, kTextPrimary, kTextMuted, true, kAccentHover, 0.45f, 1.f);
+  s.fillRoundedRect(x + pad + inner * 0.34f, y + pad + inner * 0.32f, inner * 0.66f, inner * 0.58f,
+                    size * 0.08f, kBgColor, kNightshadeColor, true, kAccentAmethyst, 0.95f, 1.1f);
+  // Signature Obinyx Amethyst diagonal spark slash
+  s.drawLineAA(x + size * 0.76f, y + size * 0.22f, x + size * 0.26f, y + size * 0.78f,
+               std::max(1.8f, size * 0.07f), kAccentHighlight, kAccentAmethyst);
+}
+
 int scale(int value, UINT dpi) {
   return MulDiv(value, static_cast<int>(dpi), 96);
 }
 
-HFONT createUiFont(UINT dpi) {
-  return CreateFontW(-MulDiv(9, static_cast<int>(dpi), 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+float scaleF(float value, UINT dpi) {
+  return value * static_cast<float>(dpi) / 96.f;
+}
+
+HFONT createFont(UINT dpi, int pointSize, int weight, const wchar_t* face) {
+  return CreateFontW(-MulDiv(pointSize, static_cast<int>(dpi), 72), 0, 0, 0, weight, FALSE, FALSE,
                      FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
+}
+
+void applyDarkTitleBar(HWND window) {
+  HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+  if (!dwm) return;
+  using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+  auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(
+      GetProcAddress(dwm, "DwmSetWindowAttribute"));
+  if (fn) {
+    BOOL dark = TRUE;
+    // Attribute 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 20H1+); 19 = older Win10.
+    if (FAILED(fn(window, 20, &dark, sizeof(dark)))) {
+      fn(window, 19, &dark, sizeof(dark));
+    }
+    // Windows 11 22000+: tint native title bar to Obsidian Void (#141115) & Quartz White text.
+    const COLORREF captionColor = kBgColor;
+    const COLORREF textColor = kTextPrimary;
+    const COLORREF borderColor = kCardBorderColor;
+    fn(window, 35, &captionColor, sizeof(captionColor));
+    fn(window, 36, &textColor, sizeof(textColor));
+    fn(window, 34, &borderColor, sizeof(borderColor));
+  }
+  FreeLibrary(dwm);
+}
+
+void disableControlTheme(HWND control) {
+  HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+  if (!ux) return;
+  using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+  auto fn = reinterpret_cast<SetWindowThemeFn>(GetProcAddress(ux, "SetWindowTheme"));
+  if (fn) fn(control, L"", L"");
+  FreeLibrary(ux);
 }
 
 std::wstring toWide(const std::string& value) {
@@ -203,8 +476,30 @@ HWND addControl(WindowData& data, HWND parent, const wchar_t* type, const wchar_
   return control;
 }
 
-void addLabel(WindowData& data, HWND parent, const wchar_t* text, int x, int y, int width = 140) {
-  addControl(data, parent, L"STATIC", text, SS_LEFT | SS_CENTERIMAGE, x, y, width, 24);
+HWND addLabel(WindowData& data, HWND parent, const wchar_t* text, int x, int y, int width = 140,
+              bool muted = true) {
+  HWND ctrl = addControl(data, parent, L"STATIC", text, SS_LEFT | SS_CENTERIMAGE, x, y, width, 24);
+  if (muted) data.mutedLabels.push_back(ctrl);
+  return ctrl;
+}
+
+HWND addButton(WindowData& data, HWND parent, const wchar_t* text, int x, int y, int width,
+               int height, int id) {
+  HWND ctrl = addControl(data, parent, L"BUTTON", text, BS_OWNERDRAW | WS_TABSTOP, x, y, width,
+                         height, id);
+  SetPropW(ctrl, kWindowDataProp, reinterpret_cast<HANDLE>(&data));
+  WNDPROC orig = reinterpret_cast<WNDPROC>(
+      SetWindowLongPtrW(ctrl, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(hoverButtonProc)));
+  SetPropW(ctrl, kOrigButtonProcProp, reinterpret_cast<HANDLE>(orig));
+  return ctrl;
+}
+
+HWND addCheckbox(WindowData& data, HWND parent, const wchar_t* text, int x, int y, int width,
+                 int height, int id) {
+  HWND ctrl = addControl(data, parent, L"BUTTON", text, BS_AUTOCHECKBOX | WS_TABSTOP, x, y, width,
+                         height, id);
+  disableControlTheme(ctrl);
+  return ctrl;
 }
 
 bool parsePositiveInt(HWND control, int minimum, int maximum, int& value) {
@@ -359,48 +654,20 @@ std::wstring normalizeNewlines(const std::wstring& text) {
 
 HICON createAppIcon() {
   constexpr int kSize = 32;
-  BITMAPV5HEADER bi{};
-  bi.bV5Size = sizeof(bi);
-  bi.bV5Width = kSize;
-  bi.bV5Height = -kSize;
-  bi.bV5Planes = 1;
-  bi.bV5BitCount = 32;
-  bi.bV5Compression = BI_BITFIELDS;
-  bi.bV5RedMask = 0x00FF0000;
-  bi.bV5GreenMask = 0x0000FF00;
-  bi.bV5BlueMask = 0x000000FF;
-  bi.bV5AlphaMask = 0xFF000000;
-
-  void* bits = nullptr;
   HDC hdc = GetDC(nullptr);
-  HBITMAP colorBmp = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS,
-                                      &bits, nullptr, 0);
+  Surface32 s;
+  const bool ok = s.create(hdc, kSize, kSize);
   if (hdc) ReleaseDC(nullptr, hdc);
-  if (!colorBmp || !bits) return LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
-
-  auto* px = static_cast<uint32_t*>(bits);
-  auto fillRect = [&](int x0, int y0, int x1, int y1, uint32_t argb) {
-    for (int y = y0; y < y1; ++y) {
-      for (int x = x0; x < x1; ++x) {
-        if (x >= 0 && x < kSize && y >= 0 && y < kSize) px[y * kSize + x] = argb;
-      }
-    }
-  };
-  fillRect(0, 0, kSize, kSize, 0x00000000u);
-  // Dark rounded slate tablet/monitor bezel
-  fillRect(2, 5, 30, 25, 0xFF1E2430u);
-  fillRect(4, 7, 28, 23, 0xFF2D7FF9u);  // crisp blue display screen
-  fillRect(6, 9, 20, 21, 0xFF3DD68Cu);  // teal streaming pane accent
-  fillRect(11, 25, 21, 27, 0xFF8A94A6u);  // stand neck
-  fillRect(8, 27, 24, 29, 0xFF5D6778u);   // stand base
+  if (!ok) return LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+  std::fill_n(s.px, static_cast<std::size_t>(kSize) * kSize, 0x00000000u);
+  drawObinyxCrest(s, 1.f, 1.f, static_cast<float>(kSize - 2));
 
   HBITMAP maskBmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
   ICONINFO ii{};
   ii.fIcon = TRUE;
-  ii.hbmColor = colorBmp;
+  ii.hbmColor = s.bmp;
   ii.hbmMask = maskBmp;
   HICON icon = CreateIconIndirect(&ii);
-  DeleteObject(colorBmp);
   if (maskBmp) DeleteObject(maskBmp);
   return icon ? icon : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
 }
@@ -667,7 +934,253 @@ void setStatus(WindowData& data, const std::wstring& text) {
   appendActivityLog(data, text);
 }
 
-void updateControls(WindowData& data) {
+void destroyFonts(WindowData& data) {
+  auto delFont = [](HFONT& f) {
+    if (f) { DeleteObject(f); f = nullptr; }
+  };
+  delFont(data.font);
+  delFont(data.boldFont);
+  delFont(data.titleFont);
+  delFont(data.heroMetricFont);
+  delFont(data.overlineFont);
+  delFont(data.monoFont);
+  delFont(data.monoBoldFont);
+}
+
+void drawOwnerButton(const WindowData& data, const DRAWITEMSTRUCT* dis) {
+  if (!dis) return;
+  HDC hdc = dis->hDC;
+  RECT rc = dis->rcItem;
+  const int bw = rc.right - rc.left;
+  const int bh = rc.bottom - rc.top;
+  if (bw <= 0 || bh <= 0) return;
+
+  const int id = static_cast<int>(dis->CtlID);
+  const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+  const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+  const bool focused = (dis->itemState & ODS_FOCUS) != 0;
+  const bool hovered = !disabled && (data.hoveredButton == dis->hwndItem);
+
+  const bool primary = (id == kStartId);
+  const bool amethystOutline = (id == kSaveId);
+  const bool danger = (id == kStopId);
+
+  COLORREF fill0 = kBtnSecondaryBg;
+  COLORREF fill1 = kBtnSecondaryBg;
+  bool diagGrad = false;
+  COLORREF border = hovered ? kAccentHover : (focused ? kAccentAmethyst : kBtnSecondaryBorder);
+  COLORREF text = kTextPrimary;
+
+  if (disabled) {
+    fill0 = fill1 = kBtnDisabledBg;
+    border = kCardBorderColor;
+    text = kBtnDisabledText;
+  } else if (primary) {
+    fill0 = pressed ? kAccentDark : (hovered ? kAccentHover : kAccentAmethyst);
+    fill1 = pressed ? kNightshadeColor : (hovered ? kAccentAmethyst : kAccentDark);
+    diagGrad = true;
+    border = focused ? kAccentHighlight : (hovered ? kAccentHighlight : kAccentAmethyst);
+    text = kTextPrimary;
+  } else if (amethystOutline) {
+    fill0 = pressed ? kAccentDark : (hovered ? kAccentAmethyst : kNightshadeColor);
+    fill1 = fill0;
+    border = hovered ? kAccentHighlight : kAccentAmethyst;
+    text = kTextPrimary;
+  } else if (danger) {
+    fill0 = fill1 = pressed ? kDangerPressed : (hovered ? kDangerHover : kDangerBg);
+    border = hovered ? kTextPrimary : kStatusRed;
+    text = kStatusRed;
+  } else if (pressed) {
+    fill0 = fill1 = kBtnSecondaryPressed;
+    border = kAccentHover;
+  } else if (hovered) {
+    fill0 = fill1 = kBtnSecondaryHover;
+  }
+
+  // Match outer card/canvas behind anti-aliased rounded corners.
+  COLORREF outerBg = kBgColor;
+  if (id == kRefreshDisplaysId || id == kDisplaySettingsId || id == kClearLogId) {
+    outerBg = kCardColor;
+  } else if (id == kStartId) {
+    outerBg = Surface32::lerpColor(kCardColor, kNightshadeColor, 0.48f);
+  } else if (id == kStopId) {
+    outerBg = Surface32::lerpColor(kCardColor, kNightshadeColor, 0.63f);
+  } else if (id == kSaveId) {
+    outerBg = Surface32::lerpColor(kCardColor, kNightshadeColor, 0.79f);
+  }
+
+  Surface32 surf;
+  if (!surf.create(hdc, bw, bh)) return;
+  surf.clear(outerBg);
+  surf.fillRoundedRect(0.5f, 0.5f, static_cast<float>(bw - 1), static_cast<float>(bh - 1),
+                       static_cast<float>(scale(8, data.dpi)), fill0, fill1, diagGrad,
+                       border, 1.f, 1.f);
+
+  wchar_t label[128]{};
+  GetWindowTextW(dis->hwndItem, label, static_cast<int>(std::size(label)));
+  SetBkMode(surf.dc, TRANSPARENT);
+  SetTextColor(surf.dc, text);
+  HFONT useFont = (primary || amethystOutline || danger) ? data.boldFont : data.font;
+  HGDIOBJ oldFont = useFont ? SelectObject(surf.dc, useFont) : nullptr;
+  RECT textRc{0, pressed ? 1 : 0, bw, bh + (pressed ? 1 : 0)};
+  DrawTextW(surf.dc, label, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  if (oldFont) SelectObject(surf.dc, oldFont);
+
+  BitBlt(hdc, rc.left, rc.top, bw, bh, surf.dc, 0, 0, SRCCOPY);
+}
+
+void paintChrome(HWND window, const WindowData& data) {
+  PAINTSTRUCT ps{};
+  HDC hdc = BeginPaint(window, &ps);
+  RECT client{};
+  GetClientRect(window, &client);
+  const int cw = client.right - client.left;
+  const int ch = client.bottom - client.top;
+
+  Surface32 surf;
+  if (!surf.create(hdc, cw, ch)) {
+    EndPaint(window, &ps);
+    return;
+  }
+  surf.clear(kBgColor);
+  SetBkMode(surf.dc, TRANSPARENT);
+
+  // 1. Top Obinyx Labs Branded Header (crest + wordmark + v1.0.0 pill)
+  drawObinyxCrest(surf, static_cast<float>(scale(16, data.dpi)),
+                  static_cast<float>(scale(13, data.dpi)),
+                  static_cast<float>(scale(38, data.dpi)));
+
+  if (data.overlineFont) {
+    HGDIOBJ of = SelectObject(surf.dc, data.overlineFont);
+    SetTextColor(surf.dc, kAccentHover);
+    RECT r{scale(64, data.dpi), scale(13, data.dpi), scale(320, data.dpi), scale(28, data.dpi)};
+    DrawTextW(surf.dc, L"OBINYX LABS", -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(surf.dc, of);
+  }
+  if (data.titleFont) {
+    HGDIOBJ of = SelectObject(surf.dc, data.titleFont);
+    SetTextColor(surf.dc, kTextPrimary);
+    RECT r{scale(64, data.dpi), scale(27, data.dpi), scale(220, data.dpi), scale(52, data.dpi)};
+    DrawTextW(surf.dc, L"USB Display", -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(surf.dc, of);
+  }
+  // Nightshade + Amethyst version pill
+  surf.fillRoundedRect(static_cast<float>(scale(186, data.dpi)),
+                       static_cast<float>(scale(31, data.dpi)),
+                       static_cast<float>(scale(58, data.dpi)),
+                       static_cast<float>(scale(19, data.dpi)),
+                       static_cast<float>(scale(5, data.dpi)),
+                       kNightshadeColor, kNightshadeColor, false, kAccentAmethyst, 0.95f, 1.f);
+  if (data.overlineFont) {
+    HGDIOBJ of = SelectObject(surf.dc, data.overlineFont);
+    SetTextColor(surf.dc, kAccentHighlight);
+    RECT r{scale(186, data.dpi), scale(31, data.dpi), scale(244, data.dpi), scale(50, data.dpi)};
+    const std::wstring ver = L"V" + toWide(USB_DISPLAY_VERSION);
+    DrawTextW(surf.dc, ver.c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(surf.dc, of);
+  }
+
+  // 2. Hero Depth Panel (Signature Onyx #25283D -> Nightshade #2F1847 Diagonal Gradient)
+  surf.fillRoundedRect(static_cast<float>(scale(16, data.dpi)),
+                       static_cast<float>(scale(64, data.dpi)),
+                       static_cast<float>(scale(636, data.dpi)),
+                       static_cast<float>(scale(136, data.dpi)),
+                       static_cast<float>(scale(12, data.dpi)),
+                       kCardColor, kNightshadeColor, true, kDepthBorderColor, 1.f, 1.f);
+
+  const bool streaming = data.state && data.state->isStreaming();
+  const bool connected = streaming && data.state->isConnected();
+  const COLORREF statusColor = !streaming ? kStatusRed : (connected ? kStatusGreen : kStatusAmber);
+  const wchar_t* badgeLabel = !streaming ? L"STOPPED" : (connected ? L"STREAMING" : L"WAITING");
+
+  // Status badge pill inside Hero top-left
+  surf.fillRoundedRect(static_cast<float>(scale(30, data.dpi)),
+                       static_cast<float>(scale(77, data.dpi)),
+                       static_cast<float>(scale(102, data.dpi)),
+                       static_cast<float>(scale(22, data.dpi)),
+                       static_cast<float>(scale(6, data.dpi)),
+                       kBgColor, kBgColor, false, statusColor, 0.75f, 1.f);
+  surf.fillCircle(static_cast<float>(scale(43, data.dpi)),
+                  static_cast<float>(scale(88, data.dpi)),
+                  static_cast<float>(scale(6, data.dpi)), statusColor, 0.22f);
+  surf.fillCircle(static_cast<float>(scale(43, data.dpi)),
+                  static_cast<float>(scale(88, data.dpi)),
+                  scaleF(3.5f, data.dpi), statusColor, 1.f);
+  if (data.overlineFont) {
+    HGDIOBJ of = SelectObject(surf.dc, data.overlineFont);
+    SetTextColor(surf.dc, statusColor);
+    RECT r{scale(52, data.dpi), scale(77, data.dpi), scale(128, data.dpi), scale(99, data.dpi)};
+    DrawTextW(surf.dc, badgeLabel, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(surf.dc, of);
+  }
+  if (data.font) {
+    HGDIOBJ of = SelectObject(surf.dc, data.font);
+    SetTextColor(surf.dc, kTextMuted);
+    RECT r{scale(142, data.dpi), scale(77, data.dpi), scale(420, data.dpi), scale(99, data.dpi)};
+    DrawTextW(surf.dc, data.heroSpecText.c_str(), -1, &r,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(surf.dc, of);
+  }
+  // Big live Consolas readout (FPS / Mbps)
+  if (data.heroMetricFont) {
+    HGDIOBJ of = SelectObject(surf.dc, data.heroMetricFont);
+    SetTextColor(surf.dc, kTextPrimary);
+    RECT r{scale(30, data.dpi), scale(104, data.dpi), scale(390, data.dpi), scale(142, data.dpi)};
+    DrawTextW(surf.dc, data.heroPrimaryText.c_str(), -1, &r,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(surf.dc, of);
+  }
+  // Right-aligned live RTT / drops + LAN Target
+  if (data.monoBoldFont) {
+    HGDIOBJ of = SelectObject(surf.dc, data.monoBoldFont);
+    SetTextColor(surf.dc, kTextPrimary);
+    RECT r{scale(392, data.dpi), scale(103, data.dpi), scale(638, data.dpi), scale(123, data.dpi)};
+    DrawTextW(surf.dc, data.heroRttText.c_str(), -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(surf.dc, of);
+  }
+  if (data.monoFont) {
+    HGDIOBJ of = SelectObject(surf.dc, data.monoFont);
+    SetTextColor(surf.dc, kTextMuted);
+    RECT r{scale(360, data.dpi), scale(124, data.dpi), scale(638, data.dpi), scale(142, data.dpi)};
+    DrawTextW(surf.dc, data.heroLanText.c_str(), -1, &r,
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(surf.dc, of);
+  }
+
+  // 3. Standard Onyx Cards
+  auto drawOnyxCard = [&](int x, int y, int w, int h, const wchar_t* overline) {
+    surf.fillRoundedRect(static_cast<float>(scale(x, data.dpi)),
+                         static_cast<float>(scale(y, data.dpi)),
+                         static_cast<float>(scale(w, data.dpi)),
+                         static_cast<float>(scale(h, data.dpi)),
+                         static_cast<float>(scale(11, data.dpi)),
+                         kCardColor, kCardColor, false, kCardBorderColor, 1.f, 1.f);
+    if (overline && data.overlineFont) {
+      HGDIOBJ of = SelectObject(surf.dc, data.overlineFont);
+      SetTextColor(surf.dc, kAccentHover);
+      RECT tr{scale(x + 14, data.dpi), scale(y + 10, data.dpi), scale(x + w - 80, data.dpi),
+              scale(y + 28, data.dpi)};
+      DrawTextW(surf.dc, overline, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+      SelectObject(surf.dc, of);
+    }
+  };
+
+  drawOnyxCard(16, 210, 636, 212, L"01 // DISPLAY & STREAM SETTINGS");
+  drawOnyxCard(16, 474, 636, 250, L"02 // ACTIVITY LOG");
+
+  // Crisp subtle Obsidian frame around the monospace Activity Log box
+  surf.fillRoundedRect(static_cast<float>(scale(26, data.dpi)),
+                       static_cast<float>(scale(506, data.dpi)),
+                       static_cast<float>(scale(616, data.dpi)),
+                       static_cast<float>(scale(206, data.dpi)),
+                       static_cast<float>(scale(7, data.dpi)),
+                       kInputBgColor, kInputBgColor, false, kInputBorderColor, 0.7f, 1.f);
+
+  BitBlt(hdc, 0, 0, cw, ch, surf.dc, 0, 0, SRCCOPY);
+  EndPaint(window, &ps);
+}
+
+void updateControls(HWND window, WindowData& data) {
   const std::string notice = data.state->consumeHostNotice();
   if (!notice.empty()) {
     appendActivityLog(data, toWide(notice));
@@ -678,167 +1191,133 @@ void updateControls(WindowData& data) {
   }
 
   const bool streaming = data.state->isStreaming();
+  const bool connected = streaming && data.state->isConnected();
+  const int statusKind = !streaming ? 0 : (connected ? 2 : 1);
+
   EnableWindow(data.start, streaming ? FALSE : TRUE);
   EnableWindow(data.stop, streaming ? TRUE : FALSE);
 
-  if (!streaming) {
-    setText(data.connection, L"Stopped");
-  } else if (data.state->isConnected()) {
-    setText(data.connection, L"Streaming - viewer connected");
-  } else {
-    setText(data.connection, L"Streaming - waiting for viewer");
-  }
-
   const std::string enc = data.state->activeEncoder();
-  setText(data.encoderValue, enc.empty() ? L"--" : toWide(enc));
+  const std::wstring encW = enc.empty() ? L"Encoder initializing..." : toWide(enc);
+  const std::wstring modeW =
+      (data.activeConfig.bindAddress != "127.0.0.1") ? L"USB + LAN" : L"USB Loopback";
+  const std::wstring nextSpec = encW + L"  \u2022  " + modeW;
 
   const StreamTelemetry telemetry = data.state->telemetry();
-  wchar_t value[64]{};
+  wchar_t primaryBuf[96]{};
+  wchar_t rttBuf[96]{};
   if (!streaming) {
-    setText(data.fpsValue, L"-- fps");
-    setText(data.bitrateValue, L"-- Mbps");
-    setText(data.rttValue, L"-- ms");
-    setText(data.droppedValue, L"0");
-    return;
-  }
-  std::swprintf(value, std::size(value), L"%.1f fps", telemetry.fps);
-  setText(data.fpsValue, value);
-  std::swprintf(value, std::size(value), L"%.1f Mbps", telemetry.bitrateKbps / 1000.0);
-  setText(data.bitrateValue, value);
-  if (data.state->isConnected()) {
-    std::swprintf(value, std::size(value), L"%.1f ms", telemetry.rttMs);
-    setText(data.rttValue, value);
+    std::swprintf(primaryBuf, std::size(primaryBuf), L"STREAM PAUSED");
+    std::swprintf(rttBuf, std::size(rttBuf), L"RTT -- ms  |  0 dropped");
+  } else if (connected) {
+    std::swprintf(primaryBuf, std::size(primaryBuf), L"%.1f FPS  \u2022  %.1f Mbps", telemetry.fps,
+                  telemetry.bitrateKbps / 1000.0);
+    std::swprintf(rttBuf, std::size(rttBuf), L"RTT %.1f ms  |  %llu dropped", telemetry.rttMs,
+                  static_cast<unsigned long long>(telemetry.framesDropped));
   } else {
-    setText(data.rttValue, L"-- ms");
+    std::swprintf(primaryBuf, std::size(primaryBuf), L"WAITING FOR TABLET");
+    std::swprintf(rttBuf, std::size(rttBuf), L"Port %d  |  Plug in USB",
+                  data.state->activePort());
   }
-  std::swprintf(value, std::size(value), L"%llu",
-                static_cast<unsigned long long>(telemetry.framesDropped));
-  setText(data.droppedValue, value);
+
+  const std::wstring nextPrimary(primaryBuf);
+  const std::wstring nextRtt(rttBuf);
+  if (statusKind != data.heroStatusKind || nextPrimary != data.heroPrimaryText ||
+      nextSpec != data.heroSpecText || nextRtt != data.heroRttText) {
+    data.heroStatusKind = statusKind;
+    data.heroPrimaryText = nextPrimary;
+    data.heroSpecText = nextSpec;
+    data.heroRttText = nextRtt;
+    RECT heroRc{scale(16, data.dpi), scale(64, data.dpi), scale(652, data.dpi),
+                scale(152, data.dpi)};
+    InvalidateRect(window, &heroRc, FALSE);
+  }
 }
 
 void createControls(HWND window, WindowData& data) {
   data.allControls.clear();
-  if (data.font) {
-    DeleteObject(data.font);
-    data.font = nullptr;
-  }
-  data.font = createUiFont(data.dpi);
+  data.mutedLabels.clear();
+  destroyFonts(data);
+  data.font = createFont(data.dpi, 9, FW_NORMAL, L"Segoe UI");
+  data.boldFont = createFont(data.dpi, 9, FW_SEMIBOLD, L"Segoe UI");
+  data.titleFont = createFont(data.dpi, 14, FW_BOLD, L"Segoe UI");
+  data.heroMetricFont = createFont(data.dpi, 17, FW_BOLD, L"Consolas");
+  data.overlineFont = createFont(data.dpi, 8, FW_BOLD, L"Consolas");
+  data.monoFont = createFont(data.dpi, 8, FW_NORMAL, L"Consolas");
+  data.monoBoldFont = createFont(data.dpi, 9, FW_SEMIBOLD, L"Consolas");
+  data.heroLanText = L"LAN " + detectLanIpv4Summary(data.config.port);
 
-  addLabel(data, window, L"Display", 24, 20, 130);
+  // Header right button
+  data.hideTray = addButton(data, window, L"Minimize to Tray", 522, 18, 130, 28, kHideTrayId);
+
+  // Hero Depth Panel bottom action buttons (y = 152..188)
+  data.start = addButton(data, window, L"\u25B6  Start Stream", 30, 152, 206, 35, kStartId);
+  data.stop = addButton(data, window, L"\u25A0  Stop Stream", 244, 152, 162, 35, kStopId);
+  data.save = addButton(data, window, L"Apply && Save", 414, 152, 224, 35, kSaveId);
+
+  // Card 1: 01 // DISPLAY & STREAM SETTINGS (y = 210..422)
+  addLabel(data, window, L"Display", 30, 242, 92);
   data.display = addControl(data, window, L"COMBOBOX", L"",
                             CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP,
-                            164, 20, 346, 180, kDisplayId);
-  data.refreshDisplays = addControl(data, window, L"BUTTON", L"Refresh",
-                                    BS_PUSHBUTTON | WS_TABSTOP,
-                                    518, 19, 78, 26, kRefreshDisplaysId);
+                            128, 242, 342, 180, kDisplayId);
+  data.refreshDisplays = addButton(data, window, L"Refresh", 478, 241, 74, 26, kRefreshDisplaysId);
+  data.displaySettings = addButton(data, window, L"Display...", 558, 241, 80, 26, kDisplaySettingsId);
 
-  addLabel(data, window, L"Resolution (W x H)", 24, 54, 130);
+  addLabel(data, window, L"Resolution", 30, 278, 92);
   data.width = addControl(data, window, L"EDIT", L"",
                           WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                          164, 54, 88, 24, kWidthId);
-  addLabel(data, window, L"x", 258, 54, 14);
+                          128, 278, 78, 24, kWidthId);
+  addLabel(data, window, L"\u00D7", 212, 278, 12);
   data.height = addControl(data, window, L"EDIT", L"",
                            WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                           274, 54, 88, 24, kHeightId);
-  data.matchTablet = addControl(data, window, L"BUTTON", L"Match Tablet Size",
-                                BS_AUTOCHECKBOX | WS_TABSTOP,
-                                378, 54, 140, 24, kMatchTabletId);
-  data.displaySettings = addControl(data, window, L"BUTTON", L"Display...",
-                                    BS_PUSHBUTTON | WS_TABSTOP,
-                                    526, 53, 90, 26, kDisplaySettingsId);
-
-  addLabel(data, window, L"Port", 24, 88, 130);
-  data.port = addControl(data, window, L"EDIT", L"",
-                         WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                         164, 88, 110, 24, kPortId);
-  addLabel(data, window, L"Bitrate (kbps)", 296, 88, 100);
-  data.bitrate = addControl(data, window, L"EDIT", L"",
-                            WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                            404, 88, 110, 24, kBitrateId);
-
-  addLabel(data, window, L"Frame rate (FPS)", 24, 122, 130);
+                           228, 278, 78, 24, kHeightId);
+  data.matchTablet = addCheckbox(data, window, L"Match Tablet Size", 322, 278, 152, 24, kMatchTabletId);
+  addLabel(data, window, L"FPS", 490, 278, 36);
   data.fps = addControl(data, window, L"EDIT", L"",
                         WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
-                        164, 122, 110, 24, kFpsId);
-  addLabel(data, window, L"Codec", 296, 122, 100);
+                        530, 278, 108, 24, kFpsId);
+
+  addLabel(data, window, L"Port", 30, 314, 92);
+  data.port = addControl(data, window, L"EDIT", L"",
+                         WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
+                         128, 314, 92, 24, kPortId);
+  addLabel(data, window, L"Bitrate (kbps)", 236, 314, 84);
+  data.bitrate = addControl(data, window, L"EDIT", L"",
+                            WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP,
+                            324, 314, 98, 24, kBitrateId);
+  addLabel(data, window, L"Codec", 438, 314, 46);
   data.codec = addControl(data, window, L"COMBOBOX", L"",
                           CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                          404, 122, 110, 120, kCodecId);
+                          490, 314, 148, 120, kCodecId);
   SendMessageW(data.codec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"h264"));
   SendMessageW(data.codec, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"hevc"));
 
-  addLabel(data, window, L"Encoder", 24, 156, 130);
+  addLabel(data, window, L"Encoder", 30, 350, 92);
   data.encoder = addControl(data, window, L"COMBOBOX", L"",
                             CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                            164, 156, 110, 160, kEncoderId);
+                            128, 350, 118, 160, kEncoderId);
   for (const wchar_t* opt : kEncoderOptions) {
     SendMessageW(data.encoder, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(opt));
   }
-  data.audioEnabled = addControl(data, window, L"BUTTON", L"Stream PC Audio",
-                                 BS_AUTOCHECKBOX | WS_TABSTOP,
-                                 296, 156, 145, 24, kAudioId);
-  data.lanMode = addControl(data, window, L"BUTTON", L"Allow LAN / Wi-Fi",
-                            BS_AUTOCHECKBOX | WS_TABSTOP,
-                            450, 156, 166, 24, kLanModeId);
+  data.audioEnabled = addCheckbox(data, window, L"Stream PC Audio", 264, 350, 138, 24, kAudioId);
+  data.lanMode = addCheckbox(data, window, L"Allow LAN / Wi-Fi", 414, 350, 152, 24, kLanModeId);
 
-  data.autoStart = addControl(data, window, L"BUTTON", L"Start with Windows (minimized to tray)",
-                              BS_AUTOCHECKBOX | WS_TABSTOP,
-                              164, 186, 290, 24, kAutoStartId);
+  data.autoStart = addCheckbox(data, window, L"Start with Windows (minimized to tray)",
+                               128, 386, 310, 24, kAutoStartId);
 
-  data.start = addControl(data, window, L"BUTTON", L"Start Stream",
-                          BS_PUSHBUTTON | WS_TABSTOP,
-                          24, 218, 124, 32, kStartId);
-  data.stop = addControl(data, window, L"BUTTON", L"Stop Stream",
-                         BS_PUSHBUTTON | WS_TABSTOP,
-                         156, 218, 124, 32, kStopId);
-  data.save = addControl(data, window, L"BUTTON", L"Apply && Save",
-                         BS_PUSHBUTTON | WS_TABSTOP,
-                         288, 218, 140, 32, kSaveId);
-  data.hideTray = addControl(data, window, L"BUTTON", L"Minimize to Tray",
-                             BS_PUSHBUTTON | WS_TABSTOP,
-                             436, 218, 180, 32, kHideTrayId);
+  // Quick utility bar (y = 432..464)
+  data.adbCheck = addButton(data, window, L"Run ADB Check", 16, 432, 206, 32, kAdbId);
+  data.viewer = addButton(data, window, L"Launch Android Viewer", 231, 432, 206, 32, kViewerId);
+  data.copyToken = addButton(data, window, L"Copy Pairing Token", 446, 432, 206, 32, kCopyTokenId);
 
-  data.adbCheck = addControl(data, window, L"BUTTON", L"Run ADB Check",
-                             BS_PUSHBUTTON | WS_TABSTOP,
-                             24, 260, 165, 32, kAdbId);
-  data.viewer = addControl(data, window, L"BUTTON", L"Launch Android Viewer",
-                           BS_PUSHBUTTON | WS_TABSTOP,
-                           197, 260, 200, 32, kViewerId);
-  data.copyToken = addControl(data, window, L"BUTTON", L"Copy Pairing Token",
-                              BS_PUSHBUTTON | WS_TABSTOP,
-                              405, 260, 211, 32, kCopyTokenId);
-
-  addLabel(data, window, L"Status", 24, 306, 90);
-  data.connection = addControl(data, window, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE,
-                               120, 306, 496, 22);
-
-  addLabel(data, window, L"LAN Target", 24, 334, 90);
-  data.lanInfo = addControl(data, window, L"STATIC",
-                            detectLanIpv4Summary(data.config.port).c_str(),
-                            SS_LEFT | SS_CENTERIMAGE, 120, 334, 496, 22);
-
-  addLabel(data, window, L"Backend", 24, 362, 90);
-  data.encoderValue = addControl(data, window, L"STATIC", L"--", SS_LEFT | SS_CENTERIMAGE,
-                                 120, 362, 496, 22);
-
-  addLabel(data, window, L"Live FPS", 24, 390, 90);
-  data.fpsValue = addControl(data, window, L"STATIC", L"-- fps", SS_LEFT | SS_CENTERIMAGE,
-                             120, 390, 130, 22);
-  addLabel(data, window, L"Bitrate", 280, 390, 80);
-  data.bitrateValue = addControl(data, window, L"STATIC", L"-- Mbps", SS_LEFT | SS_CENTERIMAGE,
-                                 370, 390, 180, 22);
-
-  addLabel(data, window, L"RTT", 24, 416, 90);
-  data.rttValue = addControl(data, window, L"STATIC", L"-- ms", SS_LEFT | SS_CENTERIMAGE,
-                             120, 416, 130, 22);
-  addLabel(data, window, L"Dropped", 280, 416, 80);
-  data.droppedValue = addControl(data, window, L"STATIC", L"0", SS_LEFT | SS_CENTERIMAGE,
-                                 370, 416, 180, 22);
-
-  addLabel(data, window, L"Activity Log", 24, 446, 120);
+  // Card 2: 02 // ACTIVITY LOG (y = 474..724)
+  data.clearLog = addButton(data, window, L"Clear", 582, 480, 58, 22, kClearLogId);
   data.status = addControl(data, window, L"EDIT", L"Ready.",
-                           WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-                           24, 472, 592, 162);
+                           WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+                           30, 510, 608, 198);
+  if (data.monoFont) {
+    SendMessageW(data.status, WM_SETFONT, reinterpret_cast<WPARAM>(data.monoFont), TRUE);
+  }
 
   populateDisplays(data, false);
   setText(data.width, std::to_wstring(data.config.width));
@@ -870,6 +1349,7 @@ void rebuildForDpi(HWND window, WindowData& data, UINT newDpi) {
   StreamConfig snapshot = data.config;
   std::wstring ignoreError;
   readControls(data, snapshot, ignoreError);
+  data.hoveredButton = nullptr;
   for (HWND ctrl : data.allControls) {
     if (ctrl) DestroyWindow(ctrl);
   }
@@ -878,9 +1358,10 @@ void rebuildForDpi(HWND window, WindowData& data, UINT newDpi) {
   data.config = snapshot;
   createControls(window, data);
   renderActivityLog(data);
-  updateControls(data);
+  updateControls(window, data);
   EnableWindow(data.adbCheck, data.adbRunning ? FALSE : TRUE);
   EnableWindow(data.viewer, data.viewerRunning ? FALSE : TRUE);
+  InvalidateRect(window, nullptr, TRUE);
 }
 
 void handleCommand(HWND window, WindowData& data, int id) {
@@ -918,6 +1399,11 @@ void handleCommand(HWND window, WindowData& data, int id) {
     }
     return;
   }
+  if (id == kClearLogId) {
+    data.logLines.clear();
+    setText(data.status, L"");
+    return;
+  }
   if (id == kHideTrayId) {
     addTrayIcon(window, data);
     ShowWindow(window, SW_HIDE);
@@ -941,7 +1427,10 @@ void handleCommand(HWND window, WindowData& data, int id) {
     }
     data.config = current;
     data.activeConfig = current;
-    setText(data.lanInfo, detectLanIpv4Summary(current.port));
+    data.heroLanText = L"LAN " + detectLanIpv4Summary(current.port);
+    RECT heroRc{scale(16, data.dpi), scale(64, data.dpi), scale(652, data.dpi),
+                scale(152, data.dpi)};
+    InvalidateRect(window, &heroRc, FALSE);
     data.state->requestApply(current);
     data.state->requestStart();
     setStatus(data, L"Starting stream with current settings...");
@@ -957,7 +1446,10 @@ void handleCommand(HWND window, WindowData& data, int id) {
     }
     data.config = current;
     data.activeConfig = current;
-    setText(data.lanInfo, detectLanIpv4Summary(current.port));
+    data.heroLanText = L"LAN " + detectLanIpv4Summary(current.port);
+    RECT heroRc{scale(16, data.dpi), scale(64, data.dpi), scale(652, data.dpi),
+                scale(152, data.dpi)};
+    InvalidateRect(window, &heroRc, FALSE);
     data.state->requestApply(current);
     setStatus(data, L"Applying settings live and saving config.ini...");
     const std::string path = data.configPath;
@@ -1061,6 +1553,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_CREATE: {
       const UINT dpi = GetDpiForWindow(window);
       data->dpi = dpi ? dpi : 96;
+      data->bgBrush = CreateSolidBrush(kBgColor);
+      data->cardBrush = CreateSolidBrush(kCardColor);
+      data->inputBrush = CreateSolidBrush(kInputBgColor);
+      applyDarkTitleBar(window);
       data->appIcon = createAppIcon();
       if (data->appIcon) {
         SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(data->appIcon));
@@ -1069,8 +1565,44 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
       createControls(window, *data);
       addTrayIcon(window, *data);
       SetTimer(window, kTimerId, kTimerPeriodMs, nullptr);
-      updateControls(*data);
+      updateControls(window, *data);
       return 0;
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT:
+      paintChrome(window, *data);
+      return 0;
+    case WM_DRAWITEM:
+      drawOwnerButton(*data, reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+      return TRUE;
+    case WM_CTLCOLORSTATIC: {
+      HDC hdc = reinterpret_cast<HDC>(wParam);
+      HWND ctrl = reinterpret_cast<HWND>(lParam);
+      if (ctrl == data->status) {
+        SetTextColor(hdc, RGB(224, 226, 236));
+        SetBkColor(hdc, kInputBgColor);
+        return reinterpret_cast<LRESULT>(data->inputBrush);
+      }
+      const bool isMuted =
+          std::find(data->mutedLabels.begin(), data->mutedLabels.end(), ctrl) !=
+          data->mutedLabels.end();
+      SetTextColor(hdc, isMuted ? kTextMuted : kTextPrimary);
+      SetBkColor(hdc, kCardColor);
+      return reinterpret_cast<LRESULT>(data->cardBrush);
+    }
+    case WM_CTLCOLORBTN: {
+      HDC hdc = reinterpret_cast<HDC>(wParam);
+      SetTextColor(hdc, kTextPrimary);
+      SetBkColor(hdc, kCardColor);
+      return reinterpret_cast<LRESULT>(data->cardBrush);
+    }
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+      HDC hdc = reinterpret_cast<HDC>(wParam);
+      SetTextColor(hdc, kTextPrimary);
+      SetBkColor(hdc, kInputBgColor);
+      return reinterpret_cast<LRESULT>(data->inputBrush);
     }
     case WM_SIZE:
       break;
@@ -1108,7 +1640,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (!data->processRunning->load(std::memory_order_acquire)) {
           PostMessageW(window, WM_CLOSE, 0, 0);
         } else {
-          updateControls(*data);
+          updateControls(window, *data);
         }
         return 0;
       }
@@ -1164,10 +1696,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     case WM_DESTROY:
       KillTimer(window, kTimerId);
       removeTrayIcon(window, *data);
-      if (data->font) {
-        DeleteObject(data->font);
-        data->font = nullptr;
-      }
+      destroyFonts(*data);
+      if (data->bgBrush) { DeleteObject(data->bgBrush); data->bgBrush = nullptr; }
+      if (data->cardBrush) { DeleteObject(data->cardBrush); data->cardBrush = nullptr; }
+      if (data->inputBrush) { DeleteObject(data->inputBrush); data->inputBrush = nullptr; }
       if (data->appIcon) {
         DestroyIcon(data->appIcon);
         data->appIcon = nullptr;
@@ -1199,7 +1731,7 @@ int run(const std::string& configPath, StreamConfig config, HostControlState& st
   windowClass.lpfnWndProc = windowProc;
   windowClass.lpszClassName = kWindowClass;
   windowClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW
-  windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+  windowClass.hbrBackground = nullptr;
   if (!RegisterClassExW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
     processRunning.store(false, std::memory_order_release);
     return 1;
@@ -1213,7 +1745,7 @@ int run(const std::string& configPath, StreamConfig config, HostControlState& st
   data.state = &state;
   data.processRunning = &processRunning;
 
-  const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+  const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
   const UINT systemDpi = GetDpiForSystem();
   RECT rect{0, 0, scale(kBaseClientWidth, systemDpi), scale(kBaseClientHeight, systemDpi)};
   AdjustWindowRectExForDpi(&rect, style, FALSE, 0, systemDpi);

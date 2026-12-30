@@ -20,11 +20,7 @@ class AudioPlayer {
             if (value) {
                 queue.clear()
                 synchronized(lock) {
-                    try { track?.pause(); track?.flush() } catch (_: Exception) {}
-                }
-            } else {
-                synchronized(lock) {
-                    try { track?.play() } catch (_: Exception) {}
+                    releaseTrackLocked()
                 }
             }
         }
@@ -66,12 +62,23 @@ class AudioPlayer {
 
     private fun loop() {
         while (running) {
+            val hasActiveTrack = synchronized(lock) { track != null }
             val chunk = try {
-                queue.poll(100, TimeUnit.MILLISECONDS)
+                if (hasActiveTrack) {
+                    // Release low-latency AudioTrack after 3s of silence so the audio DSP can sleep.
+                    queue.poll(3, TimeUnit.SECONDS)
+                } else {
+                    // Zero CPU wakeups when idle, muted, disconnected, or backgrounded.
+                    queue.take()
+                }
             } catch (_: InterruptedException) {
                 if (!running) break
                 continue
-            } ?: continue
+            }
+            if (chunk == null) {
+                synchronized(lock) { releaseTrackLocked() }
+                continue
+            }
             if (muted) continue
             val t = ensureTrack(chunk.sampleRate, chunk.channels) ?: continue
             try {

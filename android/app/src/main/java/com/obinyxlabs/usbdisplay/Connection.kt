@@ -89,6 +89,7 @@ class Connection(
     }
 
     private fun loop(screenW: Int, screenH: Int, hz: Int) {
+        var backoffMs = 1000L
         while (running) {
             val s = Socket()
             val activeHost = host
@@ -128,6 +129,7 @@ class Connection(
                 if (receivedConfig) {
                     consecutiveRejections = 0
                     lastRejectBanner = null
+                    backoffMs = 1000L
                 }
             } catch (e: IOException) {
                 if (tcpConnected) {
@@ -161,7 +163,10 @@ class Connection(
             }
             if (!running) break
             listener.onState(waitingMessage())
-            try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
+            try { Thread.sleep(backoffMs) } catch (_: InterruptedException) { break }
+            if (!receivedConfig) {
+                backoffMs = (backoffMs + 1000L).coerceAtMost(5000L)
+            }
         }
     }
 

@@ -73,7 +73,7 @@ object Protocol {
     const val TOOL_ERASER = 2
     const val TOOL_MOUSE = 3
 
-    fun supportedCodecMask(): Int {
+    private val cachedCodecMask: Int by lazy {
         val decoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             .filterNot { it.isEncoder }
             .flatMap { info -> info.supportedTypes.map { type -> type.lowercase() } }
@@ -81,8 +81,10 @@ object Protocol {
         var mask = 0
         if (MediaFormat.MIMETYPE_VIDEO_AVC in decoders) mask = mask or 0x01
         if (MediaFormat.MIMETYPE_VIDEO_HEVC in decoders) mask = mask or 0x02
-        return mask
+        mask
     }
+
+    fun supportedCodecMask(): Int = cachedCodecMask
 
     class Header(val type: Int, val flags: Int, val length: Int, val ptsUs: Long)
 

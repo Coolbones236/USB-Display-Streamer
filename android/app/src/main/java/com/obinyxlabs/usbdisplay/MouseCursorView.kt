@@ -23,6 +23,8 @@ class MouseCursorView(context: Context) : View(context) {
     private val cursorWidth = 20f * resources.displayMetrics.density
     private val cursorHeight = 28f * resources.displayMetrics.density
     private val cursorBitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val fallbackPath = Path()
+    private val bitmapDestRect = RectF()
     private var fallbackX = 0f
     private var fallbackY = 0f
     private var fallbackVisible = false
@@ -61,8 +63,18 @@ class MouseCursorView(context: Context) : View(context) {
     }
 
     fun updateCursor(cursor: CursorUpdate) {
-        remoteX = cursor.x * width
-        remoteY = cursor.y * height
+        val nextX = cursor.x * width
+        val nextY = cursor.y * height
+        if (!cursor.visible && !remoteVisible && !cursor.shapeChanged && !fallbackVisible) {
+            return
+        }
+        if (cursor.visible == remoteVisible && !cursor.shapeChanged &&
+            nextX == remoteX && nextY == remoteY && !fallbackPending
+        ) {
+            return
+        }
+        remoteX = nextX
+        remoteY = nextY
         remoteVisible = cursor.visible
         if (!fallbackPending || cursor.visible) {
             fallbackX = remoteX
@@ -96,28 +108,24 @@ class MouseCursorView(context: Context) : View(context) {
             if (bitmap != null) {
                 val left = remoteX - hotX * videoScale
                 val top = remoteY - hotY * videoScale
-                canvas.drawBitmap(
-                    bitmap, null,
-                    RectF(left, top, left + bitmap.width * videoScale, top + bitmap.height * videoScale),
-                    cursorBitmapPaint
-                )
+                bitmapDestRect.set(left, top, left + bitmap.width * videoScale, top + bitmap.height * videoScale)
+                canvas.drawBitmap(bitmap, null, bitmapDestRect, cursorBitmapPaint)
             }
             else drawFallback(canvas, remoteX, remoteY)
         }
     }
 
     private fun drawFallback(canvas: Canvas, x: Float, y: Float) {
-        val cursor = Path().apply {
-            moveTo(x, y)
-            lineTo(x, y + cursorHeight)
-            lineTo(x + cursorWidth * 0.28f, y + cursorHeight * 0.72f)
-            lineTo(x + cursorWidth * 0.48f, y + cursorHeight)
-            lineTo(x + cursorWidth * 0.66f, y + cursorHeight * 0.91f)
-            lineTo(x + cursorWidth * 0.47f, y + cursorHeight * 0.65f)
-            lineTo(x + cursorWidth, y + cursorHeight * 0.62f)
-            close()
-        }
-        canvas.drawPath(cursor, fill)
-        canvas.drawPath(cursor, outline)
+        fallbackPath.reset()
+        fallbackPath.moveTo(x, y)
+        fallbackPath.lineTo(x, y + cursorHeight)
+        fallbackPath.lineTo(x + cursorWidth * 0.28f, y + cursorHeight * 0.72f)
+        fallbackPath.lineTo(x + cursorWidth * 0.48f, y + cursorHeight)
+        fallbackPath.lineTo(x + cursorWidth * 0.66f, y + cursorHeight * 0.91f)
+        fallbackPath.lineTo(x + cursorWidth * 0.47f, y + cursorHeight * 0.65f)
+        fallbackPath.lineTo(x + cursorWidth, y + cursorHeight * 0.62f)
+        fallbackPath.close()
+        canvas.drawPath(fallbackPath, fill)
+        canvas.drawPath(fallbackPath, outline)
     }
 }

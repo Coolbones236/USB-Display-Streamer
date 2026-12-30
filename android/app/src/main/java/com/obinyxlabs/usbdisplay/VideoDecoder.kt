@@ -59,6 +59,13 @@ class VideoDecoder(
             fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)           // real-time
             fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, c.fps.coerceAtLeast(1))
         }
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                s.setFrameRate(c.fps.coerceAtLeast(1).toFloat(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            } catch (_: Exception) {
+                // Non-fatal on devices that do not support dynamic refresh rate switching.
+            }
+        }
         var created: MediaCodec? = null
         try {
             val mc = MediaCodec.createDecoderByType(mime)
@@ -159,7 +166,9 @@ class VideoDecoder(
         val info = MediaCodec.BufferInfo()
         while (!Thread.currentThread().isInterrupted && codec === mc) {
             try {
-                val idx = mc.dequeueOutputBuffer(info, 10_000)
+                // 250 ms idle timeout avoids 100 Hz CPU wakeups on a static desktop while still
+                // returning immediately (0 ms added latency) whenever a decoded frame is ready.
+                val idx = mc.dequeueOutputBuffer(info, 250_000)
                 if (idx >= 0) {
                     if (info.size <= 0) {
                         mc.releaseOutputBuffer(idx, false)
