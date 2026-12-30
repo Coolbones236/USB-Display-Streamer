@@ -1,228 +1,296 @@
-# 🖥️ USB Display Streamer
+<div align="center">
 
-**Use an Android tablet as a plug-and-play, low-latency extra monitor for a Windows PC.**
+<img src="./assets/banner.svg" alt="Obinyx Labs — USB Display Streamer" width="100%" />
 
-![Version](https://img.shields.io/badge/release-v1.0.0-brightgreen)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%E2%86%92%20Android%207.0%2B-blue)
-![Encoder](https://img.shields.io/badge/encoder-NVENC%20%7C%20AMF%20%7C%20QSV%20%7C%20MF%20%7C%20x264-76B900)
-![Transport](https://img.shields.io/badge/transport-USB%20%7C%20Encrypted%20LAN-lightgrey)
+<br />
 
-A virtual monitor on your Windows PC is captured via **DXGI Desktop Duplication** (with instant GDI baseline capture on idle displays), converted on the GPU (BT.709 NV12), encoded with hardware acceleration (**NVENC**, **AMD AMF**, **Intel QSV**, **Media Foundation**, or software **x264/x265** fallback with adaptive bitrate), and streamed—alongside **WASAPI loopback PC audio**—over an `adb reverse` USB tunnel or **AES-128-GCM encrypted LAN/Wi-Fi** to an Android app that decodes video with **MediaCodec**. Touch, stylus (with pressure, tilt, and palm rejection), trackpad, mouse, and physical/on-screen keyboard input travel back over the same connection and are injected natively into Windows.
+[![Studio](https://img.shields.io/badge/OBINYX%20LABS-STUDIO-744FC6?style=flat-square&labelColor=141115)](https://obinyxlabs.com)
+[![CI](https://img.shields.io/github/actions/workflow/status/Coolbones236/USB-Display-Streamer/build.yml?branch=main&style=flat-square&label=CI%20%2F%20Build&labelColor=141115&color=4ADE80)](https://github.com/Coolbones236/USB-Display-Streamer/actions/workflows/build.yml)
+![Release](https://img.shields.io/badge/Release-v1.0.0-4ADE80?style=flat-square&labelColor=141115)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%E2%86%92%20Android%207.0%2B-25283D?style=flat-square&labelColor=141115)
+![Encoders](https://img.shields.io/badge/Encoders-NVENC%20%7C%20AMF%20%7C%20QSV%20%7C%20MF%20%7C%20x264-8A68D8?style=flat-square&labelColor=141115)
+![Security](https://img.shields.io/badge/Transport-USB%20ADB%20%7C%20AES--128--GCM%20LAN-744FC6?style=flat-square&labelColor=141115)
+[![License](https://img.shields.io/badge/License-License.md-7D98A1?style=flat-square&labelColor=141115)](./License.md)
 
----
+**Turn any Android tablet into a plug-and-play, low-latency extra monitor for Windows — built by [Obinyx Labs](https://obinyxlabs.com).**
+<br />
+*Hardware-accelerated virtual monitor streaming, WASAPI loopback desktop audio, native touch/stylus/trackpad/keyboard input, zero-setup USB auto-pairing, and AES-128-GCM encrypted LAN/Wi-Fi.*
 
-## 📑 Table of Contents
+[Why USB Display?](#-01--why-usb-display-streamer) •
+[Quick Start](#-02--quick-start) •
+[Architecture](#-03--streaming-architecture) •
+[Controls](#-04--host--tablet-controls) •
+[Config](#-05--configuration) •
+[Security](#-06--security--lan-encryption) •
+[Build & CI](#-07--building-from-source) •
+[Troubleshooting](#-08--troubleshooting) •
+[License](#-09--license--notices) •
+[Obinyx Labs](#-about-obinyx-labs)
 
-- [Requirements](#-requirements)
-- [Quick Start (Plug-and-Play)](#-quick-start-plug-and-play)
-- [The Control Window](#-the-control-window)
-- [Building from Source](#-building-from-source)
-- [Configuration (`config.ini`)](#-configuration-configini)
-- [Using the Tablet App](#-using-the-tablet-app)
-- [Security & LAN Encryption](#-security--lan-encryption)
-- [Troubleshooting](#-troubleshooting)
-- [Repository Layout](#-repository-layout)
-- [Design Notes & Limitations](#-design-notes--limitations)
-- [License](#-license)
-
----
-
-## 📋 Requirements
-
-### Windows PC
-- **OS & GPU:** Windows 10 or 11. Hardware encoding automatically selects **NVIDIA NVENC**, **AMD AMF**, **Intel Quick Sync (QSV)**, or **Windows Media Foundation**, falling back to software **x264/x265** if no hardware encoder is available.
-- **Virtual Display Driver:** Recommended: [Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver) by MikeTheTech (IddCx).
-  - *Note:* Unsigned drivers may require Test Mode (`bcdedit /set testsigning on`, then reboot).
-- **ADB:** Android `platform-tools` (`adb.exe`) on `PATH`, or located in `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `%LOCALAPPDATA%\Android\Sdk\platform-tools`.
-- **Building from source (optional):** Visual Studio 2022+ (C++ desktop workload), CMake 3.24+, and FFmpeg via vcpkg:
-  ```powershell
-  vcpkg install "ffmpeg[nvcodec,amf,qsv,gpl,x264]:x64-windows"
-  ```
-
-### Android Tablet
-- **OS:** Android 7.0+ (`minSdk 24`). **Android 11+ recommended** for MediaCodec low-latency mode.
-- **USB Debugging:** Developer options and USB debugging enabled (accept the *"Allow USB debugging"* prompt for your PC).
-- **Cable:** A data-capable USB cable (for USB mode or initial pairing).
-- **Building from source (optional):** JDK 17 + Android SDK (API 35). A Gradle 8.9 wrapper (`android\gradlew.bat` / `android/gradlew`) is included—no global Gradle install needed.
+</div>
 
 ---
 
-## 🚀 Quick Start (Plug-and-Play)
+## ⚡ `01 //` Why USB Display Streamer?
 
-See [Installation.md](Installation.md) for a step-by-step first-time setup walkthrough.
+Most secondary-display apps either require cloud accounts, choke on software encoding, drop stylus pressure, or silently drain tablet battery. **USB Display Streamer** is engineered from the ground up in native **C++17 (Win32 / D3D11)** and **Kotlin (Android MediaCodec)** with zero third-party runtime bloat:
 
-1. **Set up the virtual monitor:** Install the Virtual Display Driver, open **Settings → System → Display**, set **Multiple displays** to **Extend**, and snap the virtual monitor flush against one of your existing displays (no gap) so windows drag across smoothly.
-2. **Download & extract:** Unzip `usb-display-bundle.zip` (from Releases or GitHub Actions) to a folder without spaces (e.g., `C:\usb-display`). It contains `usb-display.exe`, DLLs, `config.ini`, `launch.bat`, `scripts\`, and the Android APK.
-3. **Launch & plug in:**
-   - **Direct plug-and-play:** Double-click **`usb-display.exe`** (or **`launch.bat`**).
-   - `usb-display.exe` automatically finds `config.ini` beside it, detects your plugged-in tablet over ADB (including hot-plugging later), creates and verifies `adb reverse`, auto-installs the APK if missing, pushes the pairing token, and launches the tablet app.
-   - **Single-instance & clean exit:** Only one active instance runs at a time (re-launching restores the open window). Closing the window (`X`) stops streaming, releases port `27183`, cleans up the ADB reverse tunnel, and exits immediately.
-4. **Move windows onto the tablet:** Drag windows across the extended edge or press **`Win + Shift + Left/Right`** to jump the active window onto the virtual display.
-
-> [!NOTE]
-> Dragging a browser tab onto the **USB Display Stream Control** window does not send it to the tablet—move windows onto the extended **Virtual Display Driver** monitor instead.
-
-### `launch.bat` Arguments
-`launch.bat` forwards all arguments to `scripts\install-and-run.ps1`:
-
-| Option | Meaning |
+| Engineering Pillar | How USB Display Streamer Delivers It |
 | :--- | :--- |
-| `-ApkPath <file>` | Specific APK to install (default: `app-release.apk` or `app-debug.apk` beside the script) |
-| `-SkipApkInstall` | Skip installing/updating the APK |
-| `-Serial <serial>` | Target a specific ADB device when multiple are connected |
-| `-Port <port>` | Override `[net] port` from `config.ini` |
-| `-HostAddress <ip>` | Launch the tablet app targeting a LAN IP instead of USB `127.0.0.1` |
-| `-Config <file>` | Use a different config file |
+| **True Plug-and-Play over USB** | Double-click `usb-display.exe` (or `launch.bat`) — it auto-detects plugged-in tablets over ADB, sets up and verifies `adb reverse`, auto-installs the APK if missing, pushes the pairing token, and self-heals on hot-plug. |
+| **Hardware-First Low Latency** | Captures your virtual display via **DXGI Desktop Duplication** (with instant GDI baseline on idle screens), converts BGRA→NV12 (BT.709) on the GPU, and encodes via **NVENC / AMD AMF / Intel QSV / Media Foundation** (or `x264`/`x265` fallback) with zero B-frames and adaptive bitrate. |
+| **Full Bi-Directional Input & Audio** | Streams Windows desktop audio via **WASAPI loopback (PCM16)** and injects **Touch**, **Trackpad**, **Stylus** (pressure, tilt, palm rejection), and **Physical/On-Screen Keyboard** natively into Windows (`PT_TOUCH` / `PT_PEN` / `SendInput`). |
+| **Battery-Conscious Android Client** | Only holds `FLAG_KEEP_SCREEN_ON` while actively streaming, releases the audio DSP after 3 s of silence (plus PC-side silent-PCM filtering), throttles idle HUD redraws, and paces `MediaCodec` + `Surface.setFrameRate`. |
+| **Encrypted LAN & Clean Lifecycle** | Supports **USB loopback** (`127.0.0.1`) or **AES-128-GCM encrypted LAN/Wi-Fi** (`0.0.0.0`) authenticated with a 16-byte pairing token. Enforces single-instance execution and cleanly releases port `27183` and ADB tunnels on exit. |
 
 ---
 
-## 🎛️ The Control Window
-
-Starting `usb-display.exe` opens the native Win32 Host Control Window:
-
-- **Display / Refresh / Display...:** Pick an attached monitor from the dropdown (or type a substring match), refresh the list, or click **Display...** to open Windows Display Settings directly.
-- **Resolution (W × H) & Match Tablet Size:** Set a target resolution or check **Match Tablet Size** to automatically switch the virtual monitor to the closest driver-supported mode matching your tablet's native resolution, aspect ratio, and refresh rate.
-- **Port / Bitrate / FPS / Codec / Encoder:** Edit stream parameters and choose an encoder backend (`auto`, `nvenc`, `amf`, `qsv`, `mf`, `software`).
-- **Stream PC Audio / Allow LAN / Wi-Fi / Start with Windows (minimized to tray):** Toggle WASAPI loopback audio, enable encrypted LAN/Wi-Fi listening (`0.0.0.0`), or register `usb-display.exe --minimized` to start automatically in the tray at Windows sign-in.
-- **Start Stream / Stop Stream / Apply & Save / Minimize to Tray:** Pause/resume streaming, apply settings live while saving `config.ini` (preserving comments and unrelated keys), or explicitly hide to the system tray. *(Clicking the normal window minimize button `_` keeps it on the taskbar; clicking `X` exits the app completely.)*
-- **Run ADB Check / Launch Android Viewer / Copy Pairing Token:** Verify ADB + tunnel + token, force-relaunch the tablet app with the current port/token, or copy the 32-hex pairing token to your clipboard for LAN/Wi-Fi setup.
-- **LAN Target, Live Telemetry & Rolling Activity Log:** Displays your PC's LAN IPv4 address(es), active encoder backend, live FPS, bitrate, RTT, dropped frames, and a scrollable rolling Activity Log showing `[net]`, `[auth]`, `[display]`, `[encoder]`, and `[adb]` diagnostics in real time.
-
----
-
-## 🛠️ Building from Source
-
-```powershell
-# 1. Build PC streamer & run C++ tests (requires Visual Studio 2022+, CMake 3.24+, vcpkg)
-cmake -S pc -B pc/build -A x64 -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake
-cmake --build pc/build --config Release
-ctest --test-dir pc/build -C Release --output-on-failure
-
-# 2. Run Android unit tests & build APKs (requires JDK 17 + Android SDK API 35; Gradle wrapper included)
-.\android\gradlew.bat -p android testDebugUnitTest assembleDebug assembleRelease --no-daemon
-
-# 3. Run
-.\launch.bat
-```
-
-### CLI & Script Options
-- **`usb-display.exe`:** `--list` (print monitors and exit), `--config <path>`, `--serial <serial>`, `--minimized` (start hidden in system tray).
-- **`scripts\run.ps1`:** `-Serial`, `-Port`, `-HostAddress`, `-Executable <path>`, `-Config <path>`, `-ForceStopApp`, `-ViewerOnly`.
-- **CI & Automated Releases (`.github/workflows/build.yml`):**
-  - Builds and unit-tests both Android (`testDebugUnitTest`, `assembleDebug`, `assembleRelease`) and Windows (`Release` + `ctest`), syntax-checks all PowerShell scripts, and packages `usb-display-bundle.zip`.
-  - Optionally signs `app-release.apk` when GitHub Actions secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` are configured (gracefully falling back to unsigned release + `app-debug.apk` if unset).
-  - Pushing a `v*` tag automatically publishes a GitHub Release with `usb-display-bundle.zip`.
-
----
-
-## ⚙️ Configuration (`config.ini`)
+## 🚀 `02 //` Quick Start
 
 > [!TIP]
-> Most settings can be edited and applied live from the Host Control Window (**Apply & Save**). Unknown keys or sections in `config.ini` are reported with their line numbers.
+> First time setting up a virtual monitor or ADB? Follow the step-by-step walkthrough in **[Installation.md](./Installation.md)**.
+
+### 1. Set Up Your Virtual Monitor
+Install the recommended [Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver) (IddCx), then open **Windows Settings → System → Display**:
+- Set **Multiple displays** to **Extend**.
+- Snap the virtual monitor **flush** against an existing monitor (no gap) so windows drag smoothly across the boundary.
+
+### 2. Download & Extract
+Unzip `usb-display-bundle.zip` (from [Releases](https://github.com/Coolbones236/USB-Display-Streamer/releases) or GitHub Actions) into a clean folder such as `C:\usb-display`. The bundle includes `usb-display.exe`, FFmpeg runtime DLLs, `config.ini`, `launch.bat`, `scripts\`, and the Android APK.
+
+### 3. Plug In & Launch
+1. Enable **USB Debugging** on your Android tablet and connect it with a data-capable USB cable (accept the *"Allow USB debugging"* prompt).
+2. Double-click **`usb-display.exe`** (or **`launch.bat`**).
+3. Move any window onto the tablet by dragging it across the extended edge or pressing **`Win + Shift + Left/Right`**.
+
+> [!NOTE]
+> Dragging a window onto the **USB Display Control Window** itself does not send it to the tablet — drag windows onto the extended **Virtual Display Driver** monitor instead.
+
+<details>
+<summary><strong>📋 Full Requirements &amp; <code>launch.bat</code> Arguments</strong> (click to expand)</summary>
+
+#### Windows PC
+- **OS:** Windows 10 or 11 (x64)
+- **GPU / Encoder:** Auto-selects **NVIDIA NVENC**, **AMD AMF**, **Intel QSV**, or **Windows Media Foundation**, with automatic **x264/x265** software fallback
+- **Virtual Display Driver:** [Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver) *(unsigned drivers may require Test Mode: `bcdedit /set testsigning on` + reboot)*
+- **ADB:** Android `platform-tools` (`adb.exe`) on `PATH`, or in `ANDROID_HOME` / `ANDROID_SDK_ROOT` / `%LOCALAPPDATA%\Android\Sdk\platform-tools`
+
+#### Android Tablet
+- **OS:** Android 7.0+ (`minSdk 24`); **Android 11+ recommended** for `MediaCodec` low-latency mode
+- **Cable:** Data-capable USB cable (for USB streaming or initial pairing)
+
+#### `launch.bat` Options *(forwarded to `scripts\install-and-run.ps1`)*
+| Flag | Description |
+| :--- | :--- |
+| `-ApkPath <file>` | Specific APK to install *(default: `app-release.apk` or `app-debug.apk` beside the script)* |
+| `-Executable <file>` | Explicit path to `usb-display.exe` |
+| `-SkipApkInstall` | Skip installing or updating the Android APK |
+| `-Serial <serial>` | Target a specific ADB device when multiple Android devices are connected |
+| `-Port <port>` | Override `[net] port` from `config.ini` |
+| `-HostAddress <ip>` | Launch the tablet app targeting a LAN IP instead of USB `127.0.0.1` |
+| `-Config <file>` | Use an alternate `config.ini` path |
+
+</details>
+
+---
+
+## 🧩 `03 //` Streaming Architecture
+
+```mermaid
+flowchart LR
+    subgraph PC["Windows PC Host (C++17 / Win32)"]
+        VD["Virtual Display Driver\n(DXGI Desktop Duplication\n+ GDI Baseline)"]
+        GPU["D3D11 Video Processor\n(BT.709 BGRA → NV12)"]
+        ENC["Hardware / SW Encoder\n(NVENC • AMF • QSV • MF • x264)\n+ Adaptive Bitrate"]
+        AUD["WASAPI Loopback\n(PCM16 + Silence Filter)"]
+        INJ["Native Input Injector\n(PT_TOUCH • PT_PEN • SendInput)"]
+        SRV["TCP Server + Auth\n(Single-Client • REJECT Codes)"]
+    end
+
+    subgraph Link["Transport Layer"]
+        USB["USB ADB Reverse\n(127.0.0.1 — Zero Crypto Overhead)"]
+        LAN["LAN / Wi-Fi\n(0.0.0.0 — AES-128-GCM Encrypted)"]
+    end
+
+    subgraph Tab["Android Tablet Viewer (Kotlin)"]
+        NET["Connection & Crypto\n(HELLO • CRYPTO_INIT • ENC_FRAME)"]
+        DEC["MediaCodec Decoder\n(Low-Latency Surface)"]
+        PLY["AudioTrack Player\n(Idle DSP Release)"]
+        UI["Touch / Trackpad / Stylus\n+ Hardware & Soft Keyboard"]
+    end
+
+    VD --> GPU --> ENC --> SRV
+    AUD --> SRV
+    SRV <--> USB <--> NET
+    SRV <--> LAN <--> NET
+    NET --> DEC
+    NET --> PLY
+    UI --> NET
+    SRV --> INJ
+```
+
+- **Low-Latency Frame Pipeline:** Zero B-frames, no lookahead, infinite GOP with on-demand IDR keyframes, bounded 2-frame video queue, and GPU-resident BT.709 NV12 conversion.
+- **Resilient Reconnects:** Hot-plugging USB automatically restores `adb reverse` and re-pairs the tablet; live Windows monitor rearrangements update touch and cursor coordinates without restarting the stream.
+- **Known Limitations:** Single connected client at a time; no HDR yet; DRM/HDCP-protected streams (e.g., Netflix/Disney+ with hardware acceleration enabled) are blacked out by Windows Desktop Duplication.
+
+---
+
+## 💻 `04 //` Host & Tablet Controls
+
+### Windows Host Control Window *(Obinyx Obsidian & Amethyst UI)*
+- **Hero Telemetry Panel:** Live glowing status badge (`STREAMING` / `WAITING` / `STOPPED`), active encoder backend, transport mode (`USB Loopback` / `USB + LAN`), real-time **FPS • Mbps**, **RTT & dropped frames**, PC LAN IPv4 address(es), and primary **`▶ Start Stream`**, **`■ Stop Stream`**, and **`Apply & Save`** buttons.
+- **`01 // DISPLAY & STREAM SETTINGS`:**
+  - **Display / Refresh / Display...:** Pick any attached monitor, refresh the list, or jump straight to Windows Display Settings.
+  - **Resolution & Match Tablet Size:** Manually choose `W × H` or auto-match the virtual monitor to the tablet's native resolution, aspect ratio, and refresh rate.
+  - **Port / Bitrate / FPS / Codec / Encoder:** Live-editable stream parameters (`auto`, `nvenc`, `amf`, `qsv`, `mf`, `software`).
+  - **Toggles:** **Stream PC Audio**, **Allow LAN / Wi-Fi**, and **Start with Windows (minimized to tray)**.
+- **Quick Utility Bar:** **Run ADB Check**, **Launch Android Viewer**, and **Copy Pairing Token**.
+- **`02 // ACTIVITY LOG`:** Scrollable monospace diagnostics showing live `[net]`, `[auth]`, `[display]`, `[encoder]`, and `[adb]` events (with one-click **Clear**).
+- **Window Lifecycle:** Only one instance runs at a time (re-launching focuses the open window). **`_`** minimizes to the taskbar, **Minimize to Tray** hides to the notification area, and **`X`** stops streaming, frees port `27183`, clears ADB tunnels, and exits cleanly.
+
+### Android Tablet Viewer
+- **Top-Left Status HUD:** Displays live resolution/FPS or exact server reject reason with one-tap **Touch ON/OFF** and **Reconnect**, auto-collapsing to a colored status dot after 4 seconds.
+- **Telemetry Overlay (`Volume Up / Down`):** Toggles live resolution, codec, FPS, Mbps, decode time, and RTT. On disconnect/rejection, automatically shows the exact structured reject code (`ERR_BAD_TOKEN`, `ERR_CODEC_MISMATCH`, `ERR_DISPLAY_INIT`, `ERR_SERVER_STOPPED`, `ERR_PROTOCOL_VERSION`).
+- **Draggable Bottom-Right `USB` Pill → Control Drawer:**
+  - **Mode:** Cycle **Touch**, **Trackpad** *(double-tap-and-drag + two-finger scroll)*, and **Stylus** *(pressure, tilt, palm rejection)*.
+  - **Audio / Rotate / Host:** Mute tablet audio, cycle **Landscape / Auto / Portrait**, or edit Host IP, port, and 32-hex pairing token (plus **Reset to USB**).
+  - **Keyboard & Shortcut Bar:** Toggle soft keyboard, toggle telemetry, or tap `Esc`, `Tab`, `Ctrl`, `Alt`, `Win`, `Del`, and arrows (`Ctrl`/`Alt`/`Win` latch with an **Amethyst highlight**). Physical/Bluetooth keyboards forward directly without opening the soft keyboard.
+
+---
+
+## 🔧 `05 //` Configuration
+
+> [!TIP]
+> Most settings in `config.ini` can be changed live from the Host Control Window via **Apply & Save** (which preserves your comments and formatting). Unknown keys or sections are reported with exact line numbers.
 
 | Section | Key | Default | Meaning |
-| :--- | :--- | :--- | :--- |
-| `[video]` | `width`, `height` | `1920`, `1200` | Target virtual monitor mode (falls back cleanly to active mode if unsupported) |
-| | `fps` | `60` | Stream/encode frame rate (`1–240`) |
-| | `bitrate_kbps` | `20000` | Constant bitrate ceiling (`100–200000`; adapts down on congestion and recovers automatically) |
-| | `codec` | `h264` | `h264` or `hevc` (auto-falls back if tablet only supports the alternate codec) |
+| :--- | :--- | :---: | :--- |
+| `[video]` | `width`, `height` | `1920`, `1200` | Target virtual monitor resolution *(cleanly adopts active mode if unsupported)* |
+| | `fps` | `60` | Stream & encode frame rate (`1–240`) |
+| | `bitrate_kbps` | `20000` | Constant bitrate ceiling (`100–200000`; adapts down on congestion and recovers) |
+| | `codec` | `h264` | `h264` or `hevc` *(auto-falls back if tablet only supports the alternate codec)* |
 | | `encoder` | `auto` | `auto`, `nvenc`, `amf`, `qsv`, `mf`, or `software` (`x264`/`x265`) |
-| `[display]` | `monitor_match` | `Virtual Display Driver` | Substring of the monitor's device string or GDI name (`display_name` also accepted) |
-| | `apply_mode` | `true` | Try to apply target mode to the virtual monitor on startup |
-| | `match_tablet_mode` | `false` | Automatically match the virtual monitor to the tablet's reported resolution/aspect/Hz |
+| `[display]` | `monitor_match` | `Virtual Display Driver` | Substring of monitor device string or GDI name (`display_name` also accepted) |
+| | `apply_mode` | `true` | Apply target resolution/refresh rate to the virtual monitor on startup |
+| | `match_tablet_mode` | `false` | Auto-switch virtual monitor to match the tablet's native resolution, aspect & Hz |
 | | `display_hz` | `60` | Minimum refresh rate applied to the virtual monitor (`24–360`) |
-| `[net]` | `port` | `27183` | TCP port (loopback via `adb reverse`, or LAN when `bind_address` is set) |
-| | `bind_address` | `127.0.0.1` | Bind IP (`127.0.0.1` for USB-only, or `0.0.0.0` for LAN/Wi-Fi; enforces token + AES-GCM) |
-| | `token_required` | `true` | Require the 16-byte pairing token on `HELLO` (always forced when `bind_address != 127.0.0.1`) |
-| | `auto_launch_viewer` | `true` | Automatically set up ADB reverse, install missing APK, and launch/pair the tablet viewer |
-| `[input]` | `enabled` | `true` | Inject touch, pen, mouse, and keyboard events into Windows |
+| `[net]` | `port` | `27183` | TCP port (USB loopback via `adb reverse`, or LAN when `bind_address` is set) |
+| | `bind_address` | `127.0.0.1` | `127.0.0.1` for USB-only, or `0.0.0.0` for LAN/Wi-Fi *(enforces token + AES-GCM)* |
+| | `token_required` | `true` | Require 16-byte pairing token on `HELLO` *(always forced for non-loopback)* |
+| | `auto_launch_viewer` | `true` | Auto-configure `adb reverse`, install missing APK, and launch/pair tablet viewer |
+| `[input]` | `enabled` | `true` | Inject touch, stylus, mouse, and keyboard input into Windows |
 | `[audio]` | `enabled` | `true` | Stream Windows desktop audio via WASAPI loopback (PCM16) |
 
 ---
 
-## 📱 Using the Tablet App
+## 🔒 `06 //` Security & LAN Encryption
 
-- **Stats Overlay:** Press **Volume Up/Down** to toggle telemetry (resolution, codec, FPS, Mbps, decode ms, RTT). While disconnected or rejected, the overlay displays the exact server reject code (`ERR_BAD_TOKEN`, `ERR_CODEC_MISMATCH`, `ERR_DISPLAY_INIT`, `ERR_SERVER_STOPPED`, `ERR_PROTOCOL_VERSION`).
-- **Top-Left HUD Pill:** Shows live streaming status or reject reason with quick toggles for **Touch/Stylus ON/OFF** and **Reconnect**. Collapses to a colored status dot after 4 seconds.
-- **Bottom-Right USB Button (Control Drawer):**
-  - **Mode:** Cycle **Touch**, **Trackpad** (with double-tap-and-drag + two-finger scroll), and **Stylus** (palm rejection + pressure/tilt).
-  - **Audio:** Toggle tablet playback mute.
-  - **Rotate:** Cycle **Landscape**, **Auto**, and **Portrait**.
-  - **Host:** Edit target IP (`127.0.0.1` for USB or PC LAN IP), port, and 32-hex pairing token, or tap **Reset to USB**.
-  - **Keyboard & Shortcut Keys:** Toggle on-screen keyboard, toggle telemetry, or tap `Esc`, `Tab`, `Ctrl`, `Alt`, `Win`, `Del`, and arrows (`Ctrl`/`Alt`/`Win` latch with blue highlight). Physical/Bluetooth keyboards also forward automatically without opening the soft keyboard.
-  - **Connect / Disconnect**
+- **Cryptographic Pairing Token:** A random 16-byte token (32 hex chars) is generated per Windows user at `%LOCALAPPDATA%\usb-display\token` (UTF-8/BOM/whitespace safe, auto-regenerated if corrupted).
+  - **USB Mode:** Automatically pushed via ADB intent extras (`--es token`) and self-healed on token mismatch.
+  - **LAN / Wi-Fi Mode:** Click **Copy Pairing Token** in the Host Control Window and paste it into the tablet's **Host** dialog — or run `.\scripts\run.ps1 -ViewerOnly -HostAddress <PC_LAN_IP>` once while plugged in over USB.
+  - **Token Rotation:** Delete `%LOCALAPPDATA%\usb-display\token` and relaunch; USB auto-re-pairs on the next connection.
+- **Authenticated LAN Transport (`AES-128-GCM`):** Every non-loopback connection automatically negotiates `CRYPTO_INIT (0x09)` with a fresh per-session 12-byte random salt (`session_key = SHA256(token || salt)[0..15]`) and wraps all video, audio, cursor, and input packets in `ENC_FRAME (0x08)` envelopes using monotonic directional nonces. USB loopback (`127.0.0.1`) skips encryption to keep CPU overhead minimal.
 
 ---
 
-## 🔒 Security & LAN Encryption
+## 📦 `07 //` Building from Source
 
-- **Pairing Token Authentication:** A cryptographically random 16-byte token (32 hex chars) is stored per Windows user at `%LOCALAPPDATA%\usb-display\token`.
-  - Over **USB**, `usb-display.exe` and the launch scripts automatically push the token to the tablet via ADB intent extras (`--es token`) and self-heal if the token ever goes out of sync.
-  - Over **LAN / Wi-Fi**, click **Copy Pairing Token** in the Host Control Window and paste it into the tablet's **Host** dialog (or run `.\scripts\run.ps1 -ViewerOnly -HostAddress <PC_LAN_IP>` once while plugged in over USB).
-  - Rotating the token: delete `%LOCALAPPDATA%\usb-display\token` and relaunch—USB auto-re-pairs on the next connection.
-- **LAN Transport Encryption (AES-128-GCM):** Non-loopback connections automatically negotiate `CRYPTO_INIT (0x09)` with a fresh per-session 12-byte random salt (`session_key = SHA256(token || salt)[0..15]`) and wrap all video, audio, cursor, and input frames in authenticated `ENC_FRAME (0x08)` envelopes with monotonic directional nonces. USB loopback (`127.0.0.1`) skips encryption to keep CPU overhead minimal.
+### Prerequisites
+- **Windows Host:** Visual Studio 2022+ (C++ desktop workload), CMake 3.24+, and FFmpeg via vcpkg:
+  ```powershell
+  vcpkg install "ffmpeg[nvcodec,amf,qsv,gpl,x264]:x64-windows"
+  ```
+- **Android Viewer:** JDK 17 + Android SDK (API 35). A Gradle 8.9 wrapper (`android\gradlew.bat` / `android/gradlew`) is included — no global Gradle install needed.
 
----
+### Build, Test & Run
+```powershell
+# 1. Build Windows C++17 host streamer & run CTest suite
+cmake -S pc -B pc/build -A x64 -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake
+cmake --build pc/build --config Release
+ctest --test-dir pc/build -C Release --output-on-failure
 
-## 🔧 Troubleshooting
+# 2. Run Android JUnit tests & build Debug + Release APKs
+.\android\gradlew.bat -p android testDebugUnitTest assembleDebug assembleRelease --no-daemon
 
-| Symptom | Likely Cause / Fix |
-| :--- | :--- |
-| Tablet shows `Rejected: ERR_BAD_TOKEN` | Token mismatch or missing token. Over USB, `usb-display.exe` auto-pushes the fresh token within a few seconds; over LAN, use **Copy Pairing Token** in the Host UI and paste it into the tablet's **Host** dialog. |
-| Tablet shows `Rejected: ERR_DISPLAY_INIT` | Check the Host **Activity Log**—usually the virtual monitor isn't attached/extended yet, or capture/encoder failed to initialize. |
-| Tablet shows `Rejected: ERR_CODEC_MISMATCH` | Tablet lacks a decoder for the configured codec and fallback failed—switch `[video] codec` to `h264`. |
-| Can't drag windows onto the tablet | Click **Display...** in the Host UI (Windows Settings → System → Display) and make sure the Virtual Display box snaps flush against another monitor with no gap. Or press **`Win + Shift + Right/Left`**. |
-| Desktop shows, but Netflix/Disney+ video is black | Windows DRM/HDCP blacks out protected video during Desktop Duplication. Disable browser hardware acceleration for DRM sites or test with YouTube/Notepad. |
-| `adb install` fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` | Switching between debug and release-signed APKs: run `adb uninstall com.obinyxlabs.usbdisplay` once, then relaunch. |
-| `adb not found` / `unauthorized` / `offline` | Install Android `platform-tools`, check your USB cable, accept the tablet's USB debugging prompt, or replug. |
-| Low FPS on a static desktop | Expected—Desktop Duplication only produces new frames when pixels change on the virtual monitor. |
-
----
-
-## 📂 Repository Layout
-
-```text
-docs/protocol.md              # Wire protocol spec (HELLO, CONFIG, REJECT, CRYPTO_INIT, ENC_FRAME, VIDEO, AUDIO, input)
-config.ini                    # PC-side streamer settings
-Installation.md               # Step-by-step installation and first-time setup guide
-launch.bat                    # Double-click quick start (calls scripts/install-and-run.ps1)
-scripts/
-  common.ps1                  # Shared helpers (INI, ADB tunnel hygiene, stale-process cleanup, token, app launcher)
-  adb_check.ps1               # Resets/verifies ADB reverse tunnel, viewer install, and token readiness
-  run.ps1                     # Launches viewer and starts streamer (also supports -ViewerOnly and -HostAddress)
-  install-and-run.ps1         # Optional APK install + tunnel + viewer + streamer launch
-pc/
-  src/                        # Windows C++17 host streamer
-    main.cpp                  # Entry point, single-instance mutex, capture/encode/adaptive-bitrate loop, ADB auto-pair thread
-    adb.*                     # Device state, verified reverse tunnel, APK install, viewer auto-launch, shutdown cancel
-    auth.*                    # Pairing token I/O (BOM-safe), masking, constant-time compare, Windows CNG AES-128-GCM
-    capture.*                 # DXGI Desktop Duplication + GDI initial baseline capture
-    display_manager.*         # Monitor enumeration, exact/best-fit mode switching, monitor-gap detection
-    encoder.*                 # D3D11 Video Processor (BT.709 NV12) + multi-backend FFmpeg encoder + live bitrate update
-    server.*                  # Single-client TCP server, REJECT codes, codec fallback, AES-GCM framing, logging
-    audio.*                   # WASAPI loopback PCM16 audio capture
-    input.*                   # Native PT_TOUCH / PT_PEN / mouse / keyboard injection
-    config.* / stream_control.* # Config validation, INI round-trip, thread-safe HostControlState & rolling log
-    gui_win32.*               # HiDPI Win32 Host Control Window, tray icon, startup toggle, clipboard & LAN info
-  tests/                      # CTest unit tests (config validation, auth/BOM, REJECT, AES-GCM, server lifecycle)
-android/
-  gradlew / gradlew.bat       # Checked-in Gradle 8.9 wrapper
-  app/proguard-rules.pro      # R8/ProGuard keep rules for protocol, MediaCodec, and release error logging
-  app/src/main/               # Kotlin Android viewer (MainActivity, Connection, Protocol, VideoDecoder, AudioPlayer, InputSender)
-  app/src/test/               # JUnit tests (ProtocolTest)
+# 3. Launch plug-and-play
+.\launch.bat
 ```
 
+### CLI Flags & Automated CI Releases
+- **`usb-display.exe`:** `--list` *(print attached monitors and exit)*, `--config <path>`, `--serial <serial>`, `--minimized` *(start hidden in system tray)*.
+- **`scripts\run.ps1`:** `-Serial`, `-Port`, `-HostAddress`, `-Executable <path>`, `-Config <path>`, `-ForceStopApp`, `-ViewerOnly`.
+- **GitHub Actions ([`.github/workflows/build.yml`](./.github/workflows/build.yml)):**
+  - Builds and unit-tests both Android (`testDebugUnitTest`, `assembleDebug`, `assembleRelease`) and Windows (`Release` + `ctest`), syntax-checks all PowerShell scripts, and packages `usb-display-bundle.zip` with `SHA256SUMS.txt`.
+  - Optionally signs `app-release.apk` when `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` secrets are configured (gracefully falling back to unsigned release + `app-debug.apk`).
+  - Pushing a `v*` tag automatically publishes a GitHub Release with `usb-display-bundle.zip` and checksums.
+
+<details>
+<summary><strong>📂 Repository Structure</strong> (click to expand)</summary>
+
+```text
+USB Display Streamer/
+├── .github/workflows/build.yml   # Windows + Android CI, signing & automated Release bundler
+├── assets/banner.svg             # Obinyx Obsidian & Amethyst hero banner + UI preview
+├── docs/protocol.md              # Wire protocol spec (HELLO, CONFIG, REJECT, CRYPTO_INIT, ENC_FRAME, VIDEO, AUDIO, input)
+├── config.ini                    # PC-side streamer configuration
+├── Installation.md               # Step-by-step first-time setup guide
+├── CHANGELOG.md                  # Release history
+├── launch.bat                    # Double-click plug-and-play launcher
+├── scripts/
+│   ├── common.ps1                # Shared helpers (INI, ADB tunnel hygiene, stale-process cleanup, token, launcher)
+│   ├── adb_check.ps1             # Resets/verifies ADB reverse tunnel, APK install & token readiness
+│   ├── run.ps1                   # Launches viewer & starts streamer (supports -ViewerOnly and -HostAddress)
+│   └── install-and-run.ps1       # Optional APK install + tunnel + viewer + streamer launch
+├── pc/
+│   ├── src/
+│   │   ├── main.cpp              # Single-instance mutex, capture/encode/adaptive-bitrate loop, ADB auto-pair thread
+│   │   ├── gui_win32.*           # HiDPI Obinyx Obsidian & Amethyst Win32 Host Control Window, tray & startup toggle
+│   │   ├── adb.*                 # Device detection, verified reverse tunnel, APK install & viewer auto-launch
+│   │   ├── auth.*                # BOM-safe token I/O, masking, constant-time compare & Windows CNG AES-128-GCM
+│   │   ├── capture.*             # DXGI Desktop Duplication + GDI initial baseline capture
+│   │   ├── display_manager.*     # Monitor enumeration, exact/best-fit mode switching & monitor-gap detection
+│   │   ├── encoder.*             # D3D11 Video Processor (BT.709 NV12) + multi-backend FFmpeg encoder
+│   │   ├── server.*              # Single-client TCP server, REJECT codes, codec fallback & AES-GCM framing
+│   │   ├── audio.*               # WASAPI loopback PCM16 capture + silence suppression
+│   │   ├── input.*               # Native PT_TOUCH / PT_PEN / mouse / keyboard injection
+│   │   └── config.* / stream_control.* # Config validation, INI round-trip & thread-safe telemetry/log state
+│   └── tests/                    # CTest suite (config validation, auth/BOM, REJECT, AES-GCM, server lifecycle)
+└── android/
+    ├── gradlew / gradlew.bat     # Checked-in Gradle 8.9 wrapper
+    ├── app/proguard-rules.pro    # R8/ProGuard keep rules for protocol, MediaCodec & release diagnostics
+    ├── app/src/main/             # Kotlin viewer (MainActivity, Connection, Protocol, VideoDecoder, AudioPlayer, InputSender)
+    └── app/src/test/             # JUnit tests (ProtocolTest)
+```
+
+</details>
+
 ---
 
-## 🧠 Design Notes & Limitations
+## 🩺 `08 //` Troubleshooting
 
-- **Low Latency:** Zero B-frames, no lookahead, infinite GOP with on-demand IDR keyframes, bounded 2-frame video queue, and GPU-resident BGRA→NV12 conversion.
-- **Resilient Reconnects:** Hot-plugging USB automatically restores the reverse tunnel and relaunches/pairs the tablet app; live Windows monitor rearrangements update touch/cursor coordinates automatically without restarting.
-- **Known Limitations:** Single client at a time; no HDR yet; DRM/HDCP-protected streams are blacked out by Windows Desktop Duplication.
+| Symptom | Cause & Fix |
+| :--- | :--- |
+| **`Rejected: ERR_BAD_TOKEN`** | Token mismatch or missing token. Over USB, `usb-display.exe` auto-pushes the fresh token within seconds; over LAN, click **Copy Pairing Token** in the Host UI and paste it into the tablet's **Host** dialog. |
+| **`Rejected: ERR_DISPLAY_INIT`** | Check the Host **Activity Log** — usually the virtual monitor isn't attached/extended yet, or capture/encoder failed to initialize. |
+| **`Rejected: ERR_CODEC_MISMATCH`** | Tablet lacks a decoder for the selected codec and fallback failed — switch `[video] codec` to `h264`. |
+| **Can't drag windows onto the tablet** | Click **Display...** in the Host UI and ensure the Virtual Display box snaps flush against another monitor with no gap — or press **`Win + Shift + Right/Left`**. |
+| **Black video on Netflix / Disney+** | Windows DRM/HDCP blanks protected video during Desktop Duplication. Disable browser hardware acceleration for DRM sites or test with YouTube/Notepad. |
+| **`INSTALL_FAILED_UPDATE_INCOMPATIBLE`** | Switching between debug and release-signed APKs: run `adb uninstall com.obinyxlabs.usbdisplay` once, then relaunch. |
+| **`adb not found` / `unauthorized` / `offline`** | Install Android `platform-tools`, check your USB cable, accept the tablet's USB debugging prompt, or replug. |
+| **Low FPS on a static desktop** | Expected — Desktop Duplication only emits frames when pixels change on the virtual monitor. |
 
 ---
 
-### 🐼 About Obinyx Labs
+## 📜 `09 //` License & Notices
+
+See **[`License.md`](./License.md)** for license terms and **[`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)** for bundled component attributions.
+
+> [!IMPORTANT]
+> Prebuilt Windows distributions bundle **FFmpeg** libraries (`avcodec`, `avutil`, `swscale`, etc.), which carry their own license obligations — review [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) when redistributing binaries.
+
+---
+
+## 🐼 About Obinyx Labs
 
 This project is developed and maintained by **[Obinyx Labs](https://obinyxlabs.com)** — an independent solo studio building purposeful automation tools, security utilities, and interactive software.
 
@@ -230,9 +298,3 @@ This project is developed and maintained by **[Obinyx Labs](https://obinyxlabs.c
 
 * 🌐 **Website:** [obinyxlabs.com](https://obinyxlabs.com)
 * 📫 **Contact:** [contact@obinyxlabs.com](mailto:contact@obinyxlabs.com)
-
----
-
-## 📄 License
-
-See [`License.md`](License.md). If you distribute builds, note that they bundle FFmpeg libraries, which carry their own license terms.

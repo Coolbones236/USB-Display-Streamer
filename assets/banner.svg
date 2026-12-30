@@ -1,0 +1,189 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 300" width="980" height="300" role="img" aria-label="Obinyx Labs — USB Display Streamer">
+  <defs>
+    <!-- Obinyx Obsidian & Amethyst Design System Tokens (60-30-10) -->
+    <linearGradient id="bgObsidian" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D0A0E"/>
+      <stop offset="52%" stop-color="#141115"/>
+      <stop offset="100%" stop-color="#1E132D"/>
+    </linearGradient>
+    <linearGradient id="brandSurfaceGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#25283D"/>
+      <stop offset="100%" stop-color="#2F1847"/>
+    </linearGradient>
+    <linearGradient id="amethystBtnGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#744FC6"/>
+      <stop offset="100%" stop-color="#8A68D8"/>
+    </linearGradient>
+    <linearGradient id="streamLinkGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#744FC6"/>
+      <stop offset="55%" stop-color="#C4B5FD"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+
+    <!-- Official Obinyx Panda Crest Gradients -->
+    <linearGradient id="pandaSilver" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F4F5F7"/>
+      <stop offset="55%" stop-color="#7D98A1"/>
+      <stop offset="100%" stop-color="#25283D"/>
+    </linearGradient>
+    <linearGradient id="pandaObsidian" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#25283D"/>
+      <stop offset="50%" stop-color="#2F1847"/>
+      <stop offset="100%" stop-color="#141115"/>
+    </linearGradient>
+    <linearGradient id="amethystSlash" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#5B3BA6"/>
+      <stop offset="50%" stop-color="#744FC6"/>
+      <stop offset="100%" stop-color="#C4B5FD"/>
+    </linearGradient>
+    <filter id="amethystNeon" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="2.8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <radialGradient id="amethystGlowTop" cx="22%" cy="18%" r="55%">
+      <stop offset="0%" stop-color="#744FC6" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#744FC6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nightshadeGlowRight" cx="84%" cy="78%" r="50%">
+      <stop offset="0%" stop-color="#8A68D8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#2F1847" stop-opacity="0"/>
+    </radialGradient>
+
+    <pattern id="techGrid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#744FC6" stroke-opacity="0.08" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Base Obsidian Canvas + Subtle Grid + Ambient Glows -->
+  <rect width="980" height="300" rx="18" fill="url(#bgObsidian)"/>
+  <rect width="980" height="300" rx="18" fill="url(#techGrid)"/>
+  <rect width="980" height="300" rx="18" fill="url(#amethystGlowTop)"/>
+  <rect width="980" height="300" rx="18" fill="url(#nightshadeGlowRight)"/>
+  <rect x="1" y="1" width="978" height="298" rx="17" fill="none" stroke="#744FC6" stroke-opacity="0.45" stroke-width="1.5"/>
+
+  <!-- Left Column: Obinyx Labs Crest + USB Display Streamer Identity -->
+  <g transform="translate(44, 38)">
+    <!-- Obinyx Panda Crest Container -->
+    <rect x="0" y="0" width="60" height="60" rx="14" fill="url(#brandSurfaceGrad)" stroke="#8A68D8" stroke-opacity="0.65" stroke-width="1.5"/>
+    <g transform="translate(4, 6) scale(0.216)">
+      <polygon points="48,88 26,64 26,38 46,18 76,18 92,34 80,46 70,36 52,36 44,44 44,58 60,74" fill="#141115" stroke="#8A68D8" stroke-width="3.4" stroke-linejoin="round"/>
+      <polygon points="192,88 214,64 214,38 194,18 164,18 148,34 160,46 170,36 188,36 196,44 196,58 180,74" fill="#141115" stroke="#744FC6" stroke-width="3.4" stroke-linejoin="round"/>
+      <polygon points="94,38 146,38 202,94 202,130 142,190 98,190 38,130 38,94" fill="#141115"/>
+      <polygon points="94,38 120,38 120,104 72,164 38,130 38,94" fill="url(#pandaSilver)"/>
+      <polygon points="94,38 120,38 120,86 72,86 58,96" fill="#F4F5F7" opacity="0.45"/>
+      <polygon points="120,38 146,38 202,94 202,130 142,190 120,190 120,104" fill="url(#pandaObsidian)"/>
+      <polygon points="120,104 164,58 202,94 202,130 142,190 120,190" fill="#2F1847" opacity="0.8"/>
+      <polyline points="146,38 202,94 202,130 142,190 132,190" fill="none" stroke="#8A68D8" stroke-width="3.4" stroke-linejoin="round" filter="url(#amethystNeon)"/>
+      <polyline points="72,164 98,190 108,190" fill="none" stroke="#744FC6" stroke-width="2.6" stroke-linejoin="round"/>
+      <polygon points="56,108 70,96 92,102 104,116 86,136 62,126" fill="#141115"/>
+      <polygon points="69,112 91,119 88,123 68,116" fill="#C4B5FD" filter="url(#amethystNeon)"/>
+      <polygon points="184,108 170,96 148,102 136,116 154,136 178,126" fill="#141115"/>
+      <polygon points="171,112 149,119 152,123 172,116" fill="#8A68D8" filter="url(#amethystNeon)"/>
+      <polygon points="120,114 144,142 120,174 96,142" fill="#25283D"/>
+      <polygon points="104,144 136,144 128,158 120,162 112,158" fill="#141115"/>
+      <polygon points="117,158 123,158 123,178 117,178" fill="#141115"/>
+      <polygon points="164,50 168,54 68,162 64,158" fill="#141115"/>
+      <line x1="168" y1="50" x2="66" y2="160" stroke="url(#amethystSlash)" stroke-width="4.2" stroke-linecap="round" filter="url(#amethystNeon)"/>
+    </g>
+
+    <!-- Studio Wordmark Overline + Product Title -->
+    <text x="76" y="19" fill="#8A68D8" font-family="Consolas, 'JetBrains Mono', monospace" font-size="11.5" font-weight="700" letter-spacing="2.4">
+      OBINYX LABS // DISPLAY STREAMER
+    </text>
+    <text x="75" y="50" fill="#F4F5F7" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="31" font-weight="800" letter-spacing="-0.6">
+      USB Display
+    </text>
+
+    <!-- Release Badge Pill -->
+    <rect x="274" y="29" width="144" height="24" rx="12" fill="#2F1847" stroke="#744FC6" stroke-width="1"/>
+    <circle cx="288" cy="41" r="3.5" fill="#4ADE80"/>
+    <text x="352" y="45" text-anchor="middle" fill="#C4B5FD" font-family="Consolas, monospace" font-size="10.5" font-weight="700">V1.0.0 • PLUG &amp; PLAY</text>
+
+    <!-- Tagline -->
+    <text x="0" y="92" fill="#F4F5F7" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="16" font-weight="600">
+      Turn Your Android Tablet into a Low-Latency Windows Monitor.
+    </text>
+    <text x="0" y="117" fill="#7D98A1" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13.5">
+      Hardware-encoded virtual display streaming with WASAPI audio, native
+    </text>
+    <text x="0" y="137" fill="#7D98A1" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="13.5">
+      touch &amp; stylus input, ADB auto-pairing, and AES-128-GCM LAN encryption.
+    </text>
+
+    <!-- Obinyx Token Feature Chips -->
+    <g transform="translate(0, 162)" font-family="Consolas, 'JetBrains Mono', monospace" font-size="11" font-weight="700">
+      <rect x="0" y="0" width="114" height="28" rx="7" fill="#25283D" stroke="#744FC6" stroke-opacity="0.65"/>
+      <text x="57" y="18" text-anchor="middle" fill="#C4B5FD">NVENC / AMF</text>
+
+      <rect x="124" y="0" width="114" height="28" rx="7" fill="#25283D" stroke="#7D98A1" stroke-opacity="0.35"/>
+      <text x="181" y="18" text-anchor="middle" fill="#4ADE80">AES-128-GCM</text>
+
+      <rect x="248" y="0" width="122" height="28" rx="7" fill="#25283D" stroke="#7D98A1" stroke-opacity="0.35"/>
+      <text x="309" y="18" text-anchor="middle" fill="#F4F5F7">Stylus + Audio</text>
+
+      <rect x="380" y="0" width="106" height="28" rx="7" fill="#25283D" stroke="#7D98A1" stroke-opacity="0.35"/>
+      <text x="433" y="18" text-anchor="middle" fill="#F59E0B">USB &amp; Wi-Fi</text>
+    </g>
+
+    <!-- Studio Signature -->
+    <text x="0" y="216" fill="#7D98A1" font-family="Consolas, 'JetBrains Mono', monospace" font-size="10.5" letter-spacing="1.4">
+      ENGINEERED WITH A PURPOSE. // OBINYXLABS.COM
+    </text>
+  </g>
+
+  <!-- Right Column: Obsidian & Amethyst Host Control Window Preview -->
+  <g transform="translate(585, 34)">
+    <rect x="0" y="0" width="352" height="232" rx="14" fill="#25283D" stroke="#744FC6" stroke-opacity="0.55" stroke-width="1.5"/>
+
+    <!-- App Chrome Row -->
+    <circle cx="19" cy="19" r="4.5" fill="#8A68D8"/>
+    <text x="31" y="23" fill="#F4F5F7" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.1">OBINYX // USB DISPLAY</text>
+    <rect x="262" y="10" width="76" height="18" rx="5" fill="#141115" stroke="#7D98A1" stroke-opacity="0.3"/>
+    <text x="300" y="22" text-anchor="middle" fill="#7D98A1" font-family="Consolas, monospace" font-size="9.5">Tray Ready</text>
+
+    <!-- Hero Depth Gradient Telemetry Panel -->
+    <rect x="14" y="37" width="324" height="84" rx="10" fill="url(#brandSurfaceGrad)" stroke="#744FC6" stroke-opacity="0.5"/>
+    <rect x="24" y="47" width="84" height="17" rx="4" fill="#141115" stroke="#4ADE80" stroke-opacity="0.65"/>
+    <circle cx="34" cy="55.5" r="3" fill="#4ADE80"/>
+    <text x="70" y="59" text-anchor="middle" fill="#4ADE80" font-family="Consolas, monospace" font-size="9.2" font-weight="700">STREAMING</text>
+    <text x="116" y="59" fill="#C4B5FD" font-family="Consolas, monospace" font-size="9.6">NVENC H.264 • USB + LAN</text>
+
+    <text x="24" y="100" fill="#F4F5F7" font-family="Consolas, monospace" font-size="20.5" font-weight="700">60.0 FPS • 19.4 Mbps</text>
+    <text x="326" y="88" text-anchor="end" fill="#F4F5F7" font-family="Consolas, monospace" font-size="10.5" font-weight="700">RTT 2.1 ms</text>
+    <text x="326" y="103" text-anchor="end" fill="#7D98A1" font-family="Consolas, monospace" font-size="9.2">0 dropped • BT.709</text>
+
+    <!-- Action Controls -->
+    <rect x="14" y="130" width="118" height="30" rx="7" fill="url(#amethystBtnGrad)"/>
+    <text x="73" y="149" text-anchor="middle" fill="#F4F5F7" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="700">▶ Start Stream</text>
+
+    <rect x="139" y="130" width="90" height="30" rx="7" fill="#34141D" stroke="#F87171" stroke-opacity="0.8"/>
+    <text x="184" y="149" text-anchor="middle" fill="#F87171" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="700">■ Stop</text>
+
+    <rect x="236" y="130" width="102" height="30" rx="7" fill="#2F1847" stroke="#744FC6" stroke-opacity="0.8"/>
+    <text x="287" y="149" text-anchor="middle" fill="#F4F5F7" font-family="'Segoe UI', sans-serif" font-size="11" font-weight="600">Apply &amp; Save</text>
+
+    <!-- Bottom Mini Bridge Graphic: Virtual Monitor -> Tablet -->
+    <g transform="translate(14, 172)">
+      <rect x="0" y="0" width="324" height="46" rx="8" fill="#141115" stroke="#3A4256"/>
+
+      <!-- Windows Virtual Monitor -->
+      <rect x="14" y="10" width="44" height="26" rx="4" fill="#25283D" stroke="#8A68D8" stroke-width="1.2"/>
+      <rect x="28" y="37" width="16" height="3" rx="1.5" fill="#7D98A1"/>
+      <text x="36" y="26" text-anchor="middle" fill="#F4F5F7" font-family="Consolas, monospace" font-size="8.5" font-weight="700">WIN</text>
+
+      <!-- Encrypted / USB Stream Link -->
+      <line x1="68" y1="23" x2="246" y2="23" stroke="url(#streamLinkGrad)" stroke-width="2" stroke-dasharray="5 3"/>
+      <rect x="106" y="12" width="102" height="22" rx="11" fill="#2F1847" stroke="#744FC6" stroke-opacity="0.8"/>
+      <text x="157" y="26" text-anchor="middle" fill="#C4B5FD" font-family="Consolas, monospace" font-size="8.8" font-weight="700">ADB / AES-GCM</text>
+
+      <!-- Android Tablet -->
+      <rect x="256" y="8" width="54" height="30" rx="5" fill="#25283D" stroke="#4ADE80" stroke-width="1.2"/>
+      <circle cx="305" cy="23" r="1.6" fill="#7D98A1"/>
+      <text x="281" y="26" text-anchor="middle" fill="#4ADE80" font-family="Consolas, monospace" font-size="8.5" font-weight="700">TAB</text>
+    </g>
+  </g>
+</svg>
